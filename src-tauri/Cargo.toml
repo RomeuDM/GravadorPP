@@ -1,0 +1,41 @@
+[package]
+name = "gravadorpp"
+version = "2.0.0"
+description = "Gravador 100% local de áudio/tela, chunks e transcrição com Whisper + Vulkan + Diarização"
+authors = ["GravadorPP"]
+edition = "2021"
+
+[[bin]]
+name = "GravadorPP"
+path = "src/main.rs"
+
+[lib]
+name = "gravadorpp_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+axum = "0.7"
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+wasapi = "0.16"
+hound = "3.5"
+sysinfo = "0.32"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+dirs = "5"
+anyhow = "1"
+futures-util = "0.3"
+parking_lot = "0.12"
+whisper-rs = { version = "0.16", features = ["vulkan"] }
+drag = "2.1"
+rfd = { version = "0.18", default-features = false }

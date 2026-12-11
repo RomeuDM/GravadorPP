@@ -1,0 +1,42 @@
+# Build artifacts & distributables (regenerated via scripts\build.ps1)
+app/
+installer/
+GravadorPP.lnk
+
+# Rust / Tauri build outputs
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/resources/*.dll
+
+# Frontend dependencies & build outputs
+src/web/node_modules/
+src/web/dist/
+*.tsbuildinfo
+
+# Local media, AI models & SQLite databases
+*.wav
+*.mp3
+*.mp4
+*.opus
+*.bin
+*.gguf
+*.onnx
+*.db
+*.db-wal
+*.db-shm
+*.undo.bak
+
+# Secrets, environment & logs
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+*.swp
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
