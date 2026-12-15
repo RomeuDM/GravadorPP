@@ -1,10 +1,13 @@
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::asr_registry;
+use crate::audio_editor;
 use crate::models::{
-    AppSettings, ChunkItem, FolderItem, MarkerItem, RecordingItem, SpeakerAlias, TranscriptRecord,
-    TranscriptSegment,
+    AppSettings, ChunkItem, FolderItem, HardwareProfile, MarkerItem, RecordingItem, SpeakerAlias,
+    TranscriptRecord, TranscriptSegment,
 };
 use crate::paths::AppPaths;
 
@@ -153,8 +156,21 @@ impl DatabaseService {
             .optional()
             .unwrap_or(None);
 
-        raw.and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let mut s: AppSettings = raw
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        s.whisper_use_gpu = false;
+        let rt_valid = asr_registry::find_spec(&s.realtime_model_id)
+            .map(|sp| sp.supports_realtime)
+            .unwrap_or(false);
+        if !rt_valid {
+            s.realtime_model_id = "nemotron-3.5-asr-streaming-0.6b-int8".into();
+        }
+        if asr_registry::find_spec(&s.robust_model_id).is_none() {
+            s.robust_model_id = "parakeet-tdt-0.6b-v3-int8".into();
+        }
+        s
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> anyhow::Result<()> {
@@ -169,24 +185,304 @@ impl DatabaseService {
     }
 
     pub fn list_folders(&self) -> anyhow::Result<Vec<FolderItem>> {
+        self.list_folders_for_root(None)
+    }
+
+    pub fn list_folders_for_root(&self, root_dir: Option<&Path>) -> anyhow::Result<Vec<FolderItem>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT f.id, f.name, f.color, f.created_at, COUNT(r.id)
-             FROM folders f
-             LEFT JOIN recordings r ON r.folder_id = f.id
-             GROUP BY f.id
-             ORDER BY f.created_at ASC",
+            "SELECT id, name, color, created_at FROM folders ORDER BY created_at ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(FolderItem {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                color: r.get(2)?,
-                created_at: r.get(3)?,
-                recording_count: r.get(4)?,
+        let raw_folders: Vec<FolderItem> = stmt
+            .query_map([], |r| {
+                Ok(FolderItem {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    color: r.get(2)?,
+                    created_at: r.get(3)?,
+                    recording_count: 0,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+
+        let mut counts: HashMap<String, i64> = HashMap::new();
+        {
+            let mut rstmt = conn.prepare("SELECT folder_id, file_path FROM recordings")?;
+            let rows = rstmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for (fid, fp) in rows.flatten() {
+                let include = match root_dir {
+                    Some(root) => path_is_inside_root(Path::new(&fp), root),
+                    None => true,
+                };
+                if include {
+                    *counts.entry(fid).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let disk_subdirs: Option<HashSet<String>> = root_dir.map(read_immediate_subdir_names_lower);
+
+        let out = raw_folders
+            .into_iter()
+            .filter(|f| {
+                if f.id == "folder-geral" {
+                    return true;
+                }
+                match &disk_subdirs {
+                    Some(names) => names.contains(&f.name.to_lowercase()),
+                    None => true,
+                }
             })
-        })?;
-        Ok(rows.filter_map(Result::ok).collect())
+            .map(|mut f| {
+                f.recording_count = *counts.get(&f.id).unwrap_or(&0);
+                f
+            })
+            .collect();
+
+        Ok(out)
+    }
+
+    pub fn get_folder(&self, folder_id: &str) -> anyhow::Result<Option<FolderItem>> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT id, name, color, created_at FROM folders WHERE id = ?1",
+            params![folder_id],
+            |r| {
+                Ok(FolderItem {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    color: r.get(2)?,
+                    created_at: r.get(3)?,
+                    recording_count: 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn update_recording_location(
+        &self,
+        recording_id: &str,
+        new_folder_id: &str,
+        new_file_path: &str,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE recordings SET folder_id = ?1, file_path = ?2 WHERE id = ?3",
+            params![new_folder_id, new_file_path, recording_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn sync_storage_folder(
+        &self,
+        hw: &HardwareProfile,
+        root_dir: &Path,
+        active_recording_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let _ = std::fs::create_dir_all(root_dir);
+        let _ = self.prune_missing_files(active_recording_id);
+
+        let palette = ["#10b981", "#f59e0b", "#06b6d4", "#ec4899", "#8b5cf6", "#3b82f6"];
+        let mut folder_by_lower_name: HashMap<String, String> = HashMap::new();
+
+        // 1. Garante folder-geral + mapeia pastas existentes
+        {
+            let conn = self.conn.lock();
+            let geral_exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM folders WHERE id = 'folder-geral'",
+                [],
+                |r| r.get(0),
+            )?;
+            if geral_exists == 0 {
+                conn.execute(
+                    "INSERT INTO folders (id, name, color, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    params!["folder-geral", "Geral", "#6366f1", chrono::Utc::now().timestamp_millis()],
+                )?;
+            }
+
+            let mut stmt = conn.prepare("SELECT id, name FROM folders ORDER BY created_at ASC")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for (id, name) in rows.flatten() {
+                folder_by_lower_name.entry(name.to_lowercase()).or_insert(id);
+            }
+        }
+
+        // 2. Descobre subpastas reais imediatas em root_dir
+        let mut subdir_entries: Vec<(String, PathBuf, String)> = Vec::new();
+        let mut disk_folder_ids: HashSet<String> = HashSet::new();
+        disk_folder_ids.insert("folder-geral".into());
+
+        if let Ok(entries) = std::fs::read_dir(root_dir) {
+            let mut dirs: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    if !p.is_dir() {
+                        return None;
+                    }
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let low = name.to_lowercase();
+                    if name.starts_with('.')
+                        || name.starts_with('_')
+                        || matches!(low.as_str(), "chunks" | "temp" | "models" | "diarization" | "tracks")
+                    {
+                        return None;
+                    }
+                    Some((name, p))
+                })
+                .collect();
+            dirs.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+            for (idx, (name, path)) in dirs.into_iter().enumerate() {
+                let low = name.to_lowercase();
+                let fid = if let Some(existing_id) = folder_by_lower_name.get(&low) {
+                    existing_id.clone()
+                } else {
+                    let color = palette[idx % palette.len()];
+                    let created = self.create_folder(&name, color)?;
+                    folder_by_lower_name.insert(low.clone(), created.id.clone());
+                    created.id
+                };
+                disk_folder_ids.insert(fid.clone());
+                subdir_entries.push((name, path, fid));
+            }
+        }
+
+        // Remove apenas pastas vazias sem nenhuma gravação que não existam mais em root_dir
+        {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT f.id, (SELECT COUNT(*) FROM recordings r WHERE r.folder_id = f.id)
+                 FROM folders f WHERE f.id != 'folder-geral'",
+            )?;
+            let stale_empty: Vec<String> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .flatten()
+                .filter(|(id, cnt)| *cnt == 0 && !disk_folder_ids.contains(id))
+                .map(|(id, _)| id)
+                .collect();
+            for id in stale_empty {
+                let _ = conn.execute("DELETE FROM folders WHERE id = ?1", params![id]);
+            }
+        }
+
+        // 3. Mapeia gravações já conhecidas por path normalizado
+        let mut known_by_path: HashMap<String, (String, String)> = HashMap::new();
+        {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare("SELECT id, folder_id, file_path FROM recordings")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for (id, fid, fp) in rows.flatten() {
+                known_by_path.insert(normalize_path_key(Path::new(&fp)), (id, fid));
+            }
+        }
+
+        // 4. Sincroniza raiz -> folder-geral e subpastas imediatas -> suas respectivas pastas
+        let mut scan_targets: Vec<(PathBuf, String)> = Vec::with_capacity(1 + subdir_entries.len());
+        scan_targets.push((root_dir.to_path_buf(), "folder-geral".into()));
+        for (_, sub_path, fid) in subdir_entries {
+            scan_targets.push((sub_path, fid));
+        }
+
+        for (dir_path, target_folder_id) in scan_targets {
+            let Ok(entries) = std::fs::read_dir(&dir_path) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() || !is_supported_media_file(&path) {
+                    continue;
+                }
+                let file_name = entry.file_name().to_string_lossy().to_string();
+                let low_name = file_name.to_lowercase();
+                if low_name.ends_with(".undo.bak")
+                    || low_name.ends_with("_mic.wav")
+                    || low_name.ends_with("_sys.wav")
+                    || low_name.ends_with("_audio.wav")
+                {
+                    continue;
+                }
+
+                let key = normalize_path_key(&path);
+                if let Some((rec_id, existing_fid)) = known_by_path.get(&key) {
+                    if existing_fid != &target_folder_id {
+                        let conn = self.conn.lock();
+                        let _ = conn.execute(
+                            "UPDATE recordings SET folder_id = ?1 WHERE id = ?2",
+                            params![target_folder_id, rec_id],
+                        );
+                    }
+                    continue;
+                }
+
+                let meta = match std::fs::metadata(&path) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                if meta.len() < 128 {
+                    continue;
+                }
+
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Áudio")
+                    .to_string();
+                let created_at = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                let duration_seconds = audio_editor::media_duration_seconds(hw, &path, &self.paths.temp_dir);
+                let rec = RecordingItem {
+                    id: format!("rec-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                    folder_id: target_folder_id.clone(),
+                    title,
+                    mode: if matches!(ext.as_str(), "mp4" | "webm") {
+                        "screen".into()
+                    } else {
+                        "mixed".into()
+                    },
+                    file_path: path.to_string_lossy().to_string(),
+                    audio_path: None,
+                    mic_track_path: None,
+                    sys_track_path: None,
+                    relative_media_url: self.paths.to_relative_media_url(&path),
+                    relative_audio_url: None,
+                    duration_seconds,
+                    size_bytes: meta.len(),
+                    notes: String::new(),
+                    tags: Vec::new(),
+                    transcript_status: "none".into(),
+                    transcript_model: None,
+                    created_at,
+                    chunk_count: 0,
+                    marker_count: 0,
+                    chunks: Vec::new(),
+                };
+                let _ = self.upsert_recording(&rec);
+                known_by_path.insert(key, (rec.id, target_folder_id.clone()));
+            }
+        }
+
+        Ok(())
     }
 
     pub fn create_folder(&self, name: &str, color: &str) -> anyhow::Result<FolderItem> {
@@ -278,6 +574,15 @@ impl DatabaseService {
         query: Option<&str>,
         folder_id: Option<&str>,
     ) -> anyhow::Result<Vec<RecordingItem>> {
+        self.search_recordings_for_root(query, folder_id, None)
+    }
+
+    pub fn search_recordings_for_root(
+        &self,
+        query: Option<&str>,
+        folder_id: Option<&str>,
+        root_dir: Option<&Path>,
+    ) -> anyhow::Result<Vec<RecordingItem>> {
         let conn = self.conn.lock();
         let clean_query = query.unwrap_or("").trim();
         let has_query = !clean_query.is_empty();
@@ -331,6 +636,9 @@ impl DatabaseService {
                     list.push(r);
                 }
             }
+        }
+        if let Some(root) = root_dir {
+            list.retain(|r| path_is_inside_root(Path::new(&r.file_path), root));
         }
         for rec in &mut list {
             rec.chunks = self.list_chunks_internal(&conn, &rec.id).unwrap_or_default();
@@ -494,6 +802,19 @@ impl DatabaseService {
     pub fn delete_marker(&self, marker_id: &str) -> anyhow::Result<()> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM markers WHERE id = ?1", params![marker_id])?;
+        Ok(())
+    }
+
+    pub fn rename_marker(&self, marker_id: &str, label: &str) -> anyhow::Result<()> {
+        let clean = label.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE markers SET label = ?1 WHERE id = ?2",
+            params![clean, marker_id],
+        )?;
         Ok(())
     }
 
@@ -788,6 +1109,53 @@ impl DatabaseService {
             chunks: Vec::new(),
         })
     }
+}
+
+fn normalize_path_key(p: &Path) -> String {
+    let base = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    base.to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+fn path_is_inside_root(file_path: &Path, root_dir: &Path) -> bool {
+    let f = normalize_path_key(file_path);
+    let r = normalize_path_key(root_dir);
+    let prefix = if r.ends_with('/') { r } else { format!("{r}/") };
+    f.starts_with(&prefix)
+}
+
+fn read_immediate_subdir_names_lower(root_dir: &Path) -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(root_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let low = name.to_lowercase();
+                if !name.starts_with('.')
+                    && !name.starts_with('_')
+                    && !matches!(low.as_str(), "chunks" | "temp" | "models" | "diarization" | "tracks")
+                {
+                    set.insert(low);
+                }
+            }
+        }
+    }
+    set
+}
+
+fn is_supported_media_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "wav" | "mp3" | "m4a" | "ogg" | "opus" | "flac" | "mp4" | "webm"
+    )
 }
 
 fn remove_file_retry(path: &str) {

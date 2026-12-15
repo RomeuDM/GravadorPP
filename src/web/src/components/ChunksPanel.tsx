@@ -9,16 +9,20 @@ import {
   Trash2,
   Check,
   Scissors,
+  X,
 } from 'lucide-react';
-import { ChunkItem } from '../types';
+import { ChunkItem, TranscriptionProgress } from '../types';
 import { bridge, formatBytes, resolveMediaUrl } from '../bridge';
 
 interface ChunksPanelProps {
   mediaBaseUrl: string;
   totalDuration: number;
   chunks: ChunkItem[];
+  progressMap: Record<string, TranscriptionProgress>;
   onChanged: () => void;
   onTranscribeChunk: (chunkId: string) => void;
+  onCancelChunkTranscription: (chunkId: string) => void;
+  onSelectChunkRange?: (chunk: ChunkItem) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -26,8 +30,11 @@ export function ChunksPanel({
   mediaBaseUrl,
   totalDuration,
   chunks,
+  progressMap,
   onChanged,
   onTranscribeChunk,
+  onCancelChunkTranscription,
+  onSelectChunkRange,
   onNotify,
 }: ChunksPanelProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -101,11 +108,17 @@ export function ChunksPanel({
         const dur = Math.max(0.1, totalDuration);
         const leftPct = Math.min(100, (c.startSeconds / dur) * 100);
         const widthPct = Math.max(3, Math.min(100 - leftPct, ((c.endSeconds - c.startSeconds) / dur) * 100));
+        const prog = progressMap[`chunk:${c.id}`];
+        const effStatus = prog?.status || c.transcriptStatus;
+        const isBusy =
+          effStatus === 'queued' || effStatus === 'running' || effStatus === 'cancelling';
+        const pct = Math.max(2, Math.min(100, prog?.percent ?? (effStatus === 'queued' ? 2 : 10)));
 
         return (
           <div
             key={c.id}
-            className="bg-[#0B0D12] border border-white/[0.06] hover:border-slate-700/80 rounded-xl p-3 space-y-2 transition"
+            onClick={() => onSelectChunkRange?.(c)}
+            className="bg-[#0B0D12] border border-white/[0.06] hover:border-slate-700/80 rounded-xl p-3 space-y-2 transition cursor-pointer"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -169,7 +182,7 @@ export function ChunksPanel({
                 </div>
               </div>
 
-              <div className="flex items-center gap-1 shrink-0">
+              <div className="flex items-center gap-1 shrink-0" onClick={(e) => e.stopPropagation()}>
                 <button
                   onClick={() => handleExport(c)}
                   className="p-1.5 rounded-lg bg-slate-800/70 hover:bg-slate-700 text-slate-300 cursor-pointer"
@@ -184,24 +197,50 @@ export function ChunksPanel({
                 >
                   <Copy className="w-3.5 h-3.5" />
                 </button>
-                <button
-                  onClick={() => onTranscribeChunk(c.id)}
-                  className="p-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-300 cursor-pointer"
-                  title="Transcrever este chunk"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                </button>
+                {isBusy ? (
+                  <button
+                    onClick={() => onCancelChunkTranscription(c.id)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-500/30 text-rose-300 text-[11px] font-medium cursor-pointer"
+                    title="Cancelar transcrição deste recorte"
+                  >
+                    <X className="w-3 h-3" />
+                    <span>Cancelar</span>
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => onTranscribeChunk(c.id)}
+                    className="p-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-300 cursor-pointer"
+                    title="Transcrever este recorte"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 <button
                   onClick={() => handleDelete(c.id)}
                   className="p-1.5 rounded-lg bg-slate-800/70 hover:bg-rose-600/30 text-slate-400 hover:text-rose-300 cursor-pointer"
-                  title="Excluir chunk"
+                  title="Excluir recorte"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
               </div>
             </div>
 
-            {/* Mini-barra indicando posição do chunk na linha do tempo */}
+            {isBusy && (
+              <div className="space-y-1 bg-[#111520] border border-indigo-500/25 rounded-lg px-2.5 py-2">
+                <div className="flex items-center justify-between text-[11px] text-indigo-300">
+                  <span className="truncate">{prog?.message || 'Transcrevendo recorte...'}</span>
+                  <span className="font-mono shrink-0 ml-2">{pct}%</span>
+                </div>
+                <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-indigo-500 transition-all duration-200"
+                    style={{ width: `${pct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Mini-barra indicando posição do recorte na linha do tempo */}
             <div className="h-1 w-full bg-slate-800/80 rounded-full overflow-hidden relative">
               <div
                 className="absolute top-0 bottom-0 bg-indigo-500/80 rounded-full"

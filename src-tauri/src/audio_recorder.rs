@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -28,6 +28,8 @@ pub struct AudioRecorder {
     is_recording: Arc<AtomicBool>,
     is_paused: Arc<AtomicBool>,
     realtime_enabled: Arc<AtomicBool>,
+    mic_gain_bits: Arc<AtomicU32>,
+    sys_gain_bits: Arc<AtomicU32>,
     elapsed_seconds: Arc<Mutex<f64>>,
     pump_handle: Option<JoinHandle<()>>,
     capture_handles: Vec<JoinHandle<()>>,
@@ -39,6 +41,8 @@ impl AudioRecorder {
             is_recording: Arc::new(AtomicBool::new(false)),
             is_paused: Arc::new(AtomicBool::new(false)),
             realtime_enabled: Arc::new(AtomicBool::new(false)),
+            mic_gain_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            sys_gain_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             elapsed_seconds: Arc::new(Mutex::new(0.0)),
             pump_handle: None,
             capture_handles: Vec::new(),
@@ -63,6 +67,13 @@ impl AudioRecorder {
 
     pub fn set_realtime_enabled(&self, enabled: bool) {
         self.realtime_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_gains(&self, mic_gain: f32, system_gain: f32) {
+        self.mic_gain_bits
+            .store(mic_gain.clamp(0.0, 3.0).to_bits(), Ordering::Relaxed);
+        self.sys_gain_bits
+            .store(system_gain.clamp(0.0, 3.0).to_bits(), Ordering::Relaxed);
     }
 
     pub fn list_devices() -> Vec<AudioDeviceItem> {
@@ -224,8 +235,9 @@ impl AudioRecorder {
         let pause_flag = self.is_paused.clone();
         let rt_flag = self.realtime_enabled.clone();
         let elapsed_arc = self.elapsed_seconds.clone();
-        let mic_gain = settings.mic_gain.clamp(0.0, 3.0);
-        let sys_gain = settings.system_gain.clamp(0.0, 3.0);
+        self.set_gains(settings.mic_gain, settings.system_gain);
+        let mic_gain_atom = self.mic_gain_bits.clone();
+        let sys_gain_atom = self.sys_gain_bits.clone();
         let dual_mode = mic_queue.is_some() && sys_queue.is_some();
 
         let handle = std::thread::spawn(move || {
@@ -236,8 +248,8 @@ impl AudioRecorder {
                 sys_writer,
                 mic_queue,
                 sys_queue,
-                mic_gain,
-                sys_gain,
+                mic_gain_atom,
+                sys_gain_atom,
                 dual_mode,
                 stop_flag,
                 pause_flag,
@@ -420,7 +432,7 @@ impl VadTrack {
 
         self.buf.push(avg.clamp(-1.0, 1.0));
 
-        if avg.abs() > 0.015 {
+        if avg.abs() > 0.010 {
             if !self.in_speech {
                 self.in_speech = true;
                 self.segment_start_sec = (elapsed_sec - (self.buf.len() as f64 / 16_000.0)).max(0.0);
@@ -476,8 +488,8 @@ fn pump_loop<FLevel, FChunk>(
     mut sys_writer: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>,
     mic_queue: Option<Arc<Mutex<VecDeque<f32>>>>,
     sys_queue: Option<Arc<Mutex<VecDeque<f32>>>>,
-    mic_gain: f32,
-    sys_gain: f32,
+    mic_gain_atom: Arc<AtomicU32>,
+    sys_gain_atom: Arc<AtomicU32>,
     dual_mode: bool,
     stop_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
@@ -518,6 +530,8 @@ fn pump_loop<FLevel, FChunk>(
         let mic_samples = drain_or_pad(&mic_queue, samples_needed);
         let sys_samples = drain_or_pad(&sys_queue, samples_needed);
 
+        let mic_gain = f32::from_bits(mic_gain_atom.load(Ordering::Relaxed));
+        let sys_gain = f32::from_bits(sys_gain_atom.load(Ordering::Relaxed));
         let mut peak = 0.0f32;
         for f in 0..frames {
             let i0 = f * 2;

@@ -1,11 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
-use crate::models::{DiarizationStatus, TranscriptSegment};
+use crate::asr_utils::load_audio_as_16k_mono_f32;
+use crate::audio_preprocess::{self, PreprocessConfig};
+use crate::models::{DiarizationStatus, HardwareProfile, TranscriptSegment};
 use crate::paths::AppPaths;
+use crate::sherpa_asr;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -43,6 +48,90 @@ pub fn get_diarization_status(paths: &AppPaths) -> DiarizationStatus {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn run_diarization_with_control(
+    paths: &AppPaths,
+    hw: &HardwareProfile,
+    input_audio_path: &Path,
+    preprocess_cfg: &PreprocessConfig,
+    cluster_threshold: f32,
+    num_speakers: i32,
+    threads_override: usize,
+    cancel: Arc<AtomicBool>,
+) -> anyhow::Result<Vec<DiarizationSpan>> {
+    if cancel.load(Ordering::Relaxed) {
+        anyhow::bail!("CANCELLED");
+    }
+    let status = get_diarization_status(paths);
+    if !status.is_installed {
+        anyhow::bail!("Diarização Sherpa-ONNX não instalada.");
+    }
+
+    let mut samples = load_audio_as_16k_mono_f32(hw, &paths.temp_dir, input_audio_path).await?;
+    if samples.len() < 8_000 {
+        return Ok(Vec::new());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        anyhow::bail!("CANCELLED");
+    }
+
+    audio_preprocess::preprocess_pcm_16k_with_config(&mut samples, preprocess_cfg);
+    let prepared_wav = paths
+        .temp_dir
+        .join(format!("diar_prep_{}.wav", uuid::Uuid::new_v4().simple()));
+    audio_preprocess::write_16k_mono_wav(&prepared_wav, &samples)?;
+
+    let threads = if threads_override > 0 {
+        threads_override.clamp(1, 32).to_string()
+    } else {
+        hw.recommended_threads.clamp(2, 6).to_string()
+    };
+    let thr = cluster_threshold.clamp(0.30, 0.90);
+    let mut args = vec![
+        format!("--segmentation.pyannote-model={}", status.seg_model_path),
+        format!("--embedding.model={}", status.emb_model_path),
+        format!("--clustering.cluster-threshold={thr:.2}"),
+        "--min-duration-on=0.25".into(),
+        "--min-duration-off=0.45".into(),
+        format!("--segmentation.num-threads={threads}"),
+        format!("--embedding.num-threads={threads}"),
+    ];
+    if num_speakers >= 2 {
+        args.push(format!("--clustering.num-clusters={}", num_speakers.clamp(2, 10)));
+    }
+    args.push(prepared_wav.to_string_lossy().to_string());
+
+    let mut cmd = tokio::process::Command::new(&status.binary_path);
+    cmd.args(&args);
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&prepared_wav);
+            anyhow::bail!("Falha ao iniciar diarização Sherpa-ONNX: {e}");
+        }
+    };
+
+    let out_res = sherpa_asr::wait_child_with_cancel(child, cancel).await;
+    let _ = std::fs::remove_file(&prepared_wav);
+
+    let out = out_res?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    if !out.status.success() {
+        anyhow::bail!("Diarização Sherpa-ONNX falhou: {}", combined.trim());
+    }
+
+    Ok(parse_diarization_output(&combined))
+}
+
 pub fn run_diarization(
     paths: &AppPaths,
     wav_16k_mono_path: &Path,
@@ -54,9 +143,13 @@ pub fn run_diarization(
 
     let mut cmd = Command::new(&status.binary_path);
     cmd.args([
-        &format!("--segmentation-pyannote-model={}", status.seg_model_path),
-        &format!("--embedding-model={}", status.emb_model_path),
-        "--clustering-threshold=0.55",
+        &format!("--segmentation.pyannote-model={}", status.seg_model_path),
+        &format!("--embedding.model={}", status.emb_model_path),
+        "--clustering.cluster-threshold=0.58",
+        "--min-duration-on=0.25",
+        "--min-duration-off=0.45",
+        "--segmentation.num-threads=4",
+        "--embedding.num-threads=4",
         &wav_16k_mono_path.to_string_lossy(),
     ]);
     #[cfg(target_os = "windows")]
@@ -97,15 +190,36 @@ pub fn assign_speakers_to_segments(
             }
         }
 
-        // Se não houve sobreposição direta, pega o span mais próximo do ponto médio
+        // Se não houve sobreposição direta, pega o span mais próximo dentro de 1.5s da borda/centro
         if best_speaker.is_none() {
             let mid = (seg.start + seg.end) * 0.5;
             if let Some(nearest) = spans.iter().min_by(|a, b| {
-                let da = ((a.start + a.end) * 0.5 - mid).abs();
-                let db = ((b.start + b.end) * 0.5 - mid).abs();
+                let da = if mid < a.start {
+                    a.start - mid
+                } else if mid > a.end {
+                    mid - a.end
+                } else {
+                    0.0
+                };
+                let db = if mid < b.start {
+                    b.start - mid
+                } else if mid > b.end {
+                    mid - b.end
+                } else {
+                    0.0
+                };
                 da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
             }) {
-                best_speaker = Some(&nearest.speaker);
+                let dist = if mid < nearest.start {
+                    nearest.start - mid
+                } else if mid > nearest.end {
+                    mid - nearest.end
+                } else {
+                    0.0
+                };
+                if dist <= 1.5 {
+                    best_speaker = Some(&nearest.speaker);
+                }
             }
         }
 

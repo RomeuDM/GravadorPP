@@ -6,7 +6,7 @@ use std::time::Duration;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
-use crate::models::{AppSettings, HardwareProfile};
+use crate::models::{AppSettings, HardwareProfile, MonitorInfo};
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -26,7 +26,12 @@ impl ScreenRecorder {
         }
     }
 
-    pub fn start(&mut self, raw_video_path: PathBuf, settings: &AppSettings) -> anyhow::Result<()> {
+    pub fn start(
+        &mut self,
+        raw_video_path: PathBuf,
+        settings: &AppSettings,
+        monitor: Option<&MonitorInfo>,
+    ) -> anyhow::Result<()> {
         if !self.hw.has_ffmpeg {
             anyhow::bail!("FFmpeg não encontrado para captura de tela.");
         }
@@ -53,16 +58,16 @@ impl ScreenRecorder {
             settings.preferred_video_encoder.clone()
         };
 
-        let mut proc = spawn_ffmpeg(&self.hw.ffmpeg_path, &capture, &encoder, fps, &raw_video_path)?;
+        let mut proc = spawn_ffmpeg(&self.hw.ffmpeg_path, &capture, &encoder, fps, monitor, &raw_video_path)?;
         std::thread::sleep(Duration::from_millis(550));
 
         if let Ok(Some(status)) = proc.try_wait() {
             if !status.success() {
-                proc = spawn_ffmpeg(&self.hw.ffmpeg_path, "gdigrab", &encoder, fps, &raw_video_path)?;
+                proc = spawn_ffmpeg(&self.hw.ffmpeg_path, "gdigrab", &encoder, fps, monitor, &raw_video_path)?;
                 std::thread::sleep(Duration::from_millis(450));
                 if let Ok(Some(st2)) = proc.try_wait() {
                     if !st2.success() && encoder != "libx264" {
-                        proc = spawn_ffmpeg(&self.hw.ffmpeg_path, "gdigrab", "libx264", fps, &raw_video_path)?;
+                        proc = spawn_ffmpeg(&self.hw.ffmpeg_path, "gdigrab", "libx264", fps, monitor, &raw_video_path)?;
                     }
                 }
             }
@@ -146,6 +151,7 @@ fn spawn_ffmpeg(
     capture: &str,
     encoder: &str,
     fps: u32,
+    monitor: Option<&MonitorInfo>,
     out_path: &Path,
 ) -> anyhow::Result<Child> {
     let mut args: Vec<String> = vec![
@@ -156,11 +162,12 @@ fn spawn_ffmpeg(
     ];
 
     if capture == "ddagrab" {
+        let out_idx = monitor.map(|m| m.index).unwrap_or(0);
         args.extend([
             "-f".into(),
             "lavfi".into(),
             "-i".into(),
-            format!("ddagrab=framerate={fps}:draw_mouse=1"),
+            format!("ddagrab=output_idx={out_idx}:framerate={fps}:draw_mouse=1"),
             "-vf".into(),
             "hwdownload,format=bgra,format=nv12".into(),
         ]);
@@ -172,6 +179,20 @@ fn spawn_ffmpeg(
             fps.to_string(),
             "-draw_mouse".into(),
             "1".into(),
+        ]);
+        if let Some(m) = monitor {
+            if m.width > 0 && m.height > 0 {
+                args.extend([
+                    "-offset_x".into(),
+                    m.x.to_string(),
+                    "-offset_y".into(),
+                    m.y.to_string(),
+                    "-video_size".into(),
+                    format!("{}x{}", m.width, m.height),
+                ]);
+            }
+        }
+        args.extend([
             "-i".into(),
             "desktop".into(),
             "-vf".into(),

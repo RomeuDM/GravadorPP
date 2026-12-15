@@ -112,6 +112,201 @@ fn compute_wav_peaks(wav_path: &Path, num_buckets: usize) -> anyhow::Result<(Vec
     Ok((peaks, duration))
 }
 
+pub fn detect_speech_windows_pcm(
+    samples_16k: &[f32],
+    min_silence_sec: f64,
+    min_chunk_sec: f64,
+    max_chunk_sec: f64,
+) -> Vec<(usize, usize)> {
+    let sr = 16_000usize;
+    if samples_16k.len() < sr / 4 {
+        return if samples_16k.is_empty() {
+            Vec::new()
+        } else {
+            vec![(0, samples_16k.len())]
+        };
+    }
+
+    let frame_len = sr / 20; // 50ms = 800 samples
+    let total_sec = samples_16k.len() as f64 / sr as f64;
+    let mut rms_db = Vec::with_capacity(samples_16k.len() / frame_len + 1);
+    for chunk in samples_16k.chunks(frame_len) {
+        let sum_sq: f64 = chunk.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        let rms = (sum_sq / chunk.len().max(1) as f64).sqrt().max(1e-7);
+        rms_db.push(20.0 * rms.log10());
+    }
+
+    let thr_db = estimate_adaptive_threshold_db(&rms_db);
+    let raw = frames_to_intervals(&rms_db, 0.05, total_sec, thr_db, min_silence_sec, min_chunk_sec, max_chunk_sec, 48);
+
+    raw.into_iter()
+        .filter_map(|(s, e)| {
+            let i0 = ((s * sr as f64).floor() as usize).min(samples_16k.len());
+            let i1 = ((e * sr as f64).ceil() as usize).min(samples_16k.len());
+            if i1 > i0 + (sr / 5) {
+                Some((i0, i1))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn estimate_adaptive_threshold_db(rms_db: &[f64]) -> f64 {
+    if rms_db.is_empty() {
+        return -36.0;
+    }
+    let mut sorted = rms_db.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p20_idx = (sorted.len() / 5).min(sorted.len() - 1);
+    let p85_idx = ((sorted.len() * 85) / 100).min(sorted.len() - 1);
+    let noise_floor = sorted[p20_idx];
+    let speech_ref = sorted[p85_idx];
+    // Se houver faixa dinâmica clara, coloca limiar entre ruído e fala; senão fallback seguro
+    let candidate = if speech_ref - noise_floor >= 10.0 {
+        (noise_floor + 10.0).min(speech_ref - 6.0)
+    } else {
+        noise_floor + 8.0
+    };
+    candidate.clamp(-45.0, -24.0)
+}
+
+fn frames_to_intervals(
+    rms_db: &[f64],
+    frame_dur: f64,
+    total_sec: f64,
+    enter_db: f64,
+    min_silence_sec: f64,
+    min_chunk_sec: f64,
+    max_chunk_sec: f64,
+    max_chunks: usize,
+) -> Vec<(f64, f64)> {
+    if rms_db.is_empty() {
+        return Vec::new();
+    }
+    let exit_db = enter_db - 3.0;
+    let mut active = false;
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    let mut cur_start = -1.0f64;
+    let mut silence_accum = 0.0f64;
+
+    for (i, &db) in rms_db.iter().enumerate() {
+        let t = i as f64 * frame_dur;
+        if !active {
+            if db >= enter_db {
+                active = true;
+                cur_start = (t - 0.15).max(0.0);
+                silence_accum = 0.0;
+            }
+        } else if db >= exit_db {
+            silence_accum = 0.0;
+        } else {
+            silence_accum += frame_dur;
+            if silence_accum >= min_silence_sec {
+                let end = (t - silence_accum + 0.20).min(total_sec);
+                if end > cur_start {
+                    intervals.push((cur_start, end));
+                }
+                active = false;
+                cur_start = -1.0;
+                silence_accum = 0.0;
+            }
+        }
+    }
+    if active && cur_start >= 0.0 {
+        intervals.push((cur_start, total_sec));
+    }
+
+    // 1. Funde intervalos com lacuna menor que min_silence_sec
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if s - last.1 < min_silence_sec {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    // 2. Funde trechos muito curtos ao vizinho próximo (gap < 5s) ou descarta cliques (< min_chunk_sec)
+    let mut idx = 0;
+    while idx < merged.len() {
+        let dur = merged[idx].1 - merged[idx].0;
+        if dur < min_chunk_sec {
+            let left_gap = if idx > 0 { merged[idx].0 - merged[idx - 1].1 } else { f64::INFINITY };
+            let right_gap = if idx + 1 < merged.len() {
+                merged[idx + 1].0 - merged[idx].1
+            } else {
+                f64::INFINITY
+            };
+            if left_gap <= right_gap && left_gap < 5.0 && idx > 0 {
+                merged[idx - 1].1 = merged[idx].1;
+                merged.remove(idx);
+                continue;
+            } else if right_gap < 5.0 && idx + 1 < merged.len() {
+                merged[idx + 1].0 = merged[idx].0;
+                merged.remove(idx);
+                continue;
+            } else {
+                merged.remove(idx);
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    // 3. Divide blocos maiores que max_chunk_sec no vale de menor energia entre [0.7*max, max]
+    let mut split_list: Vec<(f64, f64)> = Vec::with_capacity(merged.len());
+    for (mut s, e) in merged {
+        while e - s > max_chunk_sec && max_chunk_sec >= 10.0 {
+            let search_start_t = s + max_chunk_sec * 0.65;
+            let search_end_t = (s + max_chunk_sec).min(e - 1.0);
+            let f0 = ((search_start_t / frame_dur) as usize).min(rms_db.len().saturating_sub(1));
+            let f1 = ((search_end_t / frame_dur) as usize).min(rms_db.len().saturating_sub(1));
+            let mut min_idx = f0;
+            let mut min_val = f64::INFINITY;
+            for fi in f0..=f1 {
+                if rms_db[fi] < min_val {
+                    min_val = rms_db[fi];
+                    min_idx = fi;
+                }
+            }
+            let cut_t = (min_idx as f64 * frame_dur).max(s + min_chunk_sec).min(e - 0.5);
+            split_list.push((s, cut_t));
+            s = cut_t;
+        }
+        if e - s >= 0.5 {
+            split_list.push((s, e));
+        }
+    }
+
+    // 4. Teto de segurança para nunca explodir em centenas de arquivos
+    while split_list.len() > max_chunks && split_list.len() > 1 {
+        let mut best_i = 0usize;
+        let mut best_gap = f64::INFINITY;
+        for i in 0..(split_list.len() - 1) {
+            let gap = split_list[i + 1].0 - split_list[i].1;
+            if gap < best_gap {
+                best_gap = gap;
+                best_i = i;
+            }
+        }
+        let next_end = split_list[best_i + 1].1;
+        split_list[best_i].1 = next_end;
+        split_list.remove(best_i + 1);
+    }
+
+    if split_list.is_empty() && total_sec >= 0.5 {
+        split_list.push((0.0, total_sec));
+    }
+
+    split_list
+        .into_iter()
+        .map(|(s, e)| ((s * 100.0).round() / 100.0, (e * 100.0).round() / 100.0))
+        .collect()
+}
+
 pub fn detect_speech_chunks_by_silence(
     wav_path: &Path,
     silence_threshold_db: f64,
@@ -129,42 +324,19 @@ pub fn detect_speech_chunks_by_silence(
     let total_sec = total_samples as f64 / (sr * ch) as f64;
 
     let window_samples = (sr / 20).max(1) * ch; // 50ms
-    let threshold_linear = 10.0f64.powf(silence_threshold_db / 20.0);
+    let frame_dur = window_samples as f64 / (sr * ch) as f64;
+    let max_val = ((1i64 << (spec.bits_per_sample.saturating_sub(1))) as f64).max(1.0);
 
-    let mut chunks = Vec::new();
-    let mut current_start: f64 = -1.0;
-    let mut silence_accum = 0.0f64;
-    let mut current_time = 0.0f64;
-
+    let mut rms_db = Vec::new();
     let mut win_sum_sq = 0.0f64;
     let mut win_count = 0usize;
 
-    let max_val = ((1i64 << (spec.bits_per_sample.saturating_sub(1))) as f64).max(1.0);
-
-    let mut process_sample = |norm: f64| {
+    let mut push_sample = |norm: f64| {
         win_sum_sq += norm * norm;
         win_count += 1;
         if win_count >= window_samples {
-            let rms = (win_sum_sq / win_count as f64).sqrt();
-            let step_dur = win_count as f64 / (sr * ch) as f64;
-
-            if rms >= threshold_linear {
-                if current_start < 0.0 {
-                    current_start = (current_time - 0.15).max(0.0);
-                }
-                silence_accum = 0.0;
-            } else if current_start >= 0.0 {
-                silence_accum += step_dur;
-                if silence_accum >= min_silence_sec {
-                    let end = (current_time - silence_accum + 0.15).min(total_sec);
-                    if end - current_start >= min_chunk_sec {
-                        chunks.push(((current_start * 100.0).round() / 100.0, (end * 100.0).round() / 100.0));
-                    }
-                    current_start = -1.0;
-                    silence_accum = 0.0;
-                }
-            }
-            current_time += step_dur;
+            let rms = (win_sum_sq / win_count as f64).sqrt().max(1e-7);
+            rms_db.push(20.0 * rms.log10());
             win_sum_sq = 0.0;
             win_count = 0;
         }
@@ -173,27 +345,32 @@ pub fn detect_speech_chunks_by_silence(
     match spec.sample_format {
         hound::SampleFormat::Int => {
             for s in reader.samples::<i32>().flatten() {
-                process_sample(s as f64 / max_val);
+                push_sample(s as f64 / max_val);
             }
         }
         hound::SampleFormat::Float => {
             for s in reader.samples::<f32>().flatten() {
-                process_sample(s as f64);
+                push_sample(s as f64);
             }
         }
     }
 
-    if current_start >= 0.0 && total_sec - current_start >= min_chunk_sec {
-        chunks.push((
-            (current_start * 100.0).round() / 100.0,
-            (total_sec * 100.0).round() / 100.0,
-        ));
-    }
+    let enter_db = if silence_threshold_db == 0.0 {
+        estimate_adaptive_threshold_db(&rms_db)
+    } else {
+        silence_threshold_db
+    };
 
-    if chunks.is_empty() && total_sec >= 0.5 {
-        chunks.push((0.0, (total_sec * 100.0).round() / 100.0));
-    }
-    Ok(chunks)
+    Ok(frames_to_intervals(
+        &rms_db,
+        frame_dur,
+        total_sec,
+        enter_db,
+        min_silence_sec,
+        min_chunk_sec,
+        300.0,
+        40,
+    ))
 }
 
 pub fn cut_segment(

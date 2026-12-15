@@ -63,14 +63,9 @@ pub fn detect_hardware() -> HardwareProfile {
     .to_string();
 
     let recommended_screen_capture = if has_ddagrab { "ddagrab" } else { "gdigrab" }.to_string();
-    let recommended_whisper_gpu = has_vulkan && !gpus.is_empty();
+    let recommended_whisper_gpu = false;
     let recommended_threads = (logical_processors / 2).clamp(2, 8);
-    let whisper_backend = if recommended_whisper_gpu {
-        "Vulkan GPU (Embutido no processo)"
-    } else {
-        "CPU (Embutido no processo)"
-    }
-    .to_string();
+    let whisper_backend = "ONNX Runtime / Sherpa-ONNX (CPU Local)".to_string();
 
     HardwareProfile {
         cpu_name,

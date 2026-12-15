@@ -13,12 +13,15 @@ import {
   Loader2,
   Sliders,
   Sparkles,
+  FolderOpen,
+  RotateCcw,
 } from 'lucide-react';
 import {
   AppSettings,
   AudioDeviceItem,
   DiarizationStatus,
   HardwareProfile,
+  MonitorInfo,
   WhisperEngineStatus,
   WhisperModelInfo,
 } from '../types';
@@ -31,12 +34,15 @@ interface SettingsModalProps {
   hardware: HardwareProfile;
   whisperEngine: WhisperEngineStatus;
   devices: AudioDeviceItem[];
+  monitors: MonitorInfo[];
   models: WhisperModelInfo[];
   diarization: DiarizationStatus;
   downloadProgress: Record<string, { percent: number; error?: string }>;
   diarizationProgress?: { percent: number; message?: string; error?: string; done?: boolean };
   onSaveSettings: (updated: AppSettings) => void;
   onModelsUpdated: (models: WhisperModelInfo[]) => void;
+  onSelectRootDir: () => void;
+  onResetRootDir: () => void;
 }
 
 export function SettingsModal({
@@ -46,14 +52,17 @@ export function SettingsModal({
   hardware,
   whisperEngine,
   devices,
+  monitors,
   models,
   diarization,
   downloadProgress,
   diarizationProgress,
   onSaveSettings,
   onModelsUpdated,
+  onSelectRootDir,
+  onResetRootDir,
 }: SettingsModalProps) {
-  const [tab, setTab] = useState<'models' | 'devices' | 'diarization'>('models');
+  const [tab, setTab] = useState<'models' | 'devices' | 'diarization' | 'advanced'>('models');
 
   if (!open) return null;
 
@@ -110,7 +119,7 @@ export function SettingsModal({
 
           <div className="flex items-center gap-1.5">
             {[
-              { id: 'models' as const, label: 'Modelos Whisper', icon: Sparkles },
+              { id: 'models' as const, label: 'Modelos ASR', icon: Sparkles },
               { id: 'devices' as const, label: 'Áudio & Vídeo', icon: Sliders },
               { id: 'diarization' as const, label: 'Diarização & Atalhos', icon: Users },
             ].map(({ id, label, icon: Icon }) => (
@@ -127,6 +136,18 @@ export function SettingsModal({
                 <span>{label}</span>
               </button>
             ))}
+
+            <button
+              onClick={() => setTab('advanced')}
+              title="Ajustes avançados de precisão dos modelos"
+              className={`ml-auto px-2 py-1 rounded-md text-[11px] transition cursor-pointer ${
+                tab === 'advanced'
+                  ? 'bg-slate-800 text-slate-200 border border-white/[0.12]'
+                  : 'text-slate-500 hover:text-slate-300'
+              }`}
+            >
+              Avançado
+            </button>
           </div>
         </div>
 
@@ -148,9 +169,7 @@ export function SettingsModal({
                   <div>
                     <div className="font-semibold text-slate-100">
                       {whisperEngine.state === 'ready'
-                        ? `Carregado na memória: ${whisperEngine.loadedModelId} (${
-                            whisperEngine.usingGpu ? 'Vulkan GPU' : 'CPU'
-                          })`
+                        ? `Carregado na memória: ${whisperEngine.loadedModelId} (ONNX Local)`
                         : whisperEngine.state === 'loading'
                           ? whisperEngine.message
                           : 'Nenhum modelo carregado na RAM (modo leve)'}
@@ -181,11 +200,13 @@ export function SettingsModal({
                     onChange={(e) => updateField('realtimeModelId', e.target.value)}
                     className="w-full bg-[#111520] border border-white/[0.06] rounded-lg px-2.5 py-1.5 text-slate-200"
                   >
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))}
+                    {models
+                      .filter((m) => m.supportsRealtime)
+                      .map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} {m.isDownloaded ? '' : '(Baixar)'}
+                        </option>
+                      ))}
                   </select>
                 </label>
 
@@ -196,15 +217,17 @@ export function SettingsModal({
                     onChange={(e) => updateField('robustModelId', e.target.value)}
                     className="w-full bg-[#111520] border border-white/[0.06] rounded-lg px-2.5 py-1.5 text-slate-200"
                   >
-                    {models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name}
-                      </option>
-                    ))}
+                    {models
+                      .filter((m) => m.supportsOffline)
+                      .map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} {m.isDownloaded ? '' : '(Baixar)'}
+                        </option>
+                      ))}
                   </select>
                 </label>
 
-                <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-1">
+                <label className="col-span-full flex items-center gap-2 text-slate-300 cursor-pointer pt-1">
                   <input
                     type="checkbox"
                     checked={settings.autoWarmupModel}
@@ -212,16 +235,6 @@ export function SettingsModal({
                     className="accent-indigo-500"
                   />
                   <span>Carregar modelo automaticamente ao abrir o app</span>
-                </label>
-
-                <label className="flex items-center gap-2 text-slate-300 cursor-pointer pt-1">
-                  <input
-                    type="checkbox"
-                    checked={settings.whisperUseGpu}
-                    onChange={(e) => updateField('whisperUseGpu', e.target.checked)}
-                    className="accent-indigo-500"
-                  />
-                  <span>Usar GPU Vulkan (fallback automático CPU)</span>
                 </label>
               </div>
 
@@ -246,7 +259,20 @@ export function SettingsModal({
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="text-xs font-semibold text-slate-100">{m.name}</span>
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase">
-                            {m.role}
+                            {m.supportsRealtime ? 'realtime + offline' : m.role}
+                          </span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                              m.family === 'nemotron'
+                                ? 'bg-lime-500/15 text-lime-300 border border-lime-500/30'
+                                : m.family === 'cohere'
+                                  ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                  : m.family === 'parakeet'
+                                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
+                            }`}
+                          >
+                            {m.badge || m.engine}
                           </span>
                           <span
                             className={`inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full font-medium ${
@@ -272,8 +298,8 @@ export function SettingsModal({
 
                         <p className="text-[11px] text-slate-400">{m.description}</p>
 
-                        {/* Badges bonitinhos com ícones Disco e RAM */}
-                        <div className="flex items-center gap-2 pt-0.5">
+                        {/* Badges bonitinhos com ícones Disco, RAM e idiomas */}
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
                           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#111520] border border-white/[0.06] text-[11px] text-slate-300 font-mono">
                             <HardDrive className="w-3 h-3 text-sky-400" />
                             <span>
@@ -286,6 +312,11 @@ export function SettingsModal({
                             <MemoryStick className="w-3 h-3 text-violet-400" />
                             <span>{m.estimatedRam} RAM</span>
                           </span>
+                          {m.languages && (
+                            <span className="text-[10px] px-2 py-0.5 rounded-md bg-[#111520] border border-white/[0.06] text-slate-400">
+                              {m.languages}
+                            </span>
+                          )}
                         </div>
 
                         {isDownloading && (
@@ -304,29 +335,31 @@ export function SettingsModal({
                       <div className="shrink-0 flex items-center gap-1.5">
                         {m.isDownloaded ? (
                           <>
-                            {isLoaded ? (
-                              <button
-                                onClick={handleUnloadModel}
-                                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-medium cursor-pointer"
-                                title="Descarregar modelo da RAM"
-                              >
-                                <Power className="w-3.5 h-3.5" />
-                                <span>Descarregar</span>
-                              </button>
-                            ) : (
-                              <button
-                                disabled={isLoading}
-                                onClick={() => handleLoadModel(m.id)}
-                                className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/30 text-indigo-300 text-xs font-medium cursor-pointer disabled:opacity-50"
-                                title="Carregar modelo na memória"
-                              >
-                                {isLoading ? (
-                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                ) : (
-                                  <Play className="w-3.5 h-3.5" />
-                                )}
-                                <span>Carregar</span>
-                              </button>
+                            {m.supportsKeepWarm && (
+                              isLoaded ? (
+                                <button
+                                  onClick={handleUnloadModel}
+                                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-medium cursor-pointer"
+                                  title="Descarregar modelo da RAM"
+                                >
+                                  <Power className="w-3.5 h-3.5" />
+                                  <span>Descarregar</span>
+                                </button>
+                              ) : (
+                                <button
+                                  disabled={isLoading}
+                                  onClick={() => handleLoadModel(m.id)}
+                                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/30 text-indigo-300 text-xs font-medium cursor-pointer disabled:opacity-50"
+                                  title="Carregar modelo na memória"
+                                >
+                                  {isLoading ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Play className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>Carregar</span>
+                                </button>
+                              )
                             )}
                             <button
                               onClick={() => handleDeleteModel(m.id)}
@@ -356,6 +389,40 @@ export function SettingsModal({
 
           {tab === 'devices' && (
             <div className="space-y-4">
+              {/* Pasta raiz dos áudios */}
+              <div className="bg-[#0B0D12] border border-white/[0.06] rounded-xl p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-indigo-300 uppercase tracking-wider">
+                    <FolderOpen className="w-4 h-4" />
+                    <span>Pasta Raiz dos Áudios</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {settings.recordingsRootDir && (
+                      <button
+                        onClick={onResetRootDir}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Restaurar padrão</span>
+                      </button>
+                    )}
+                    <button
+                      onClick={onSelectRootDir}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>Selecionar pasta...</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="text-xs font-mono text-slate-200 bg-[#111520] border border-white/[0.06] rounded-lg px-3 py-2 truncate">
+                  {settings.recordingsRootDir || 'Padrão (%LOCALAPPDATA%\\GravadorPP\\recordings)'}
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  As subpastas diretas desta pasta aparecem automaticamente na barra lateral do app. Áudios salvos diretamente na raiz ficam em <strong className="text-slate-300">Geral</strong>.
+                </p>
+              </div>
+
               <div className="bg-[#0B0D12] border border-white/[0.06] rounded-xl p-4 grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-300">
                 <div className="flex items-center gap-2 col-span-full text-indigo-300 font-semibold uppercase tracking-wider pb-1">
                   <Cpu className="w-4 h-4" />
@@ -431,6 +498,25 @@ export function SettingsModal({
                 </div>
 
                 <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-slate-300">Tela / Monitor para Gravação</label>
+                  <select
+                    value={settings.selectedMonitorIndex ?? 0}
+                    onChange={(e) => updateField('selectedMonitorIndex', Number(e.target.value))}
+                    className="w-full bg-[#0B0D12] border border-white/[0.06] rounded-lg px-3 py-2 text-xs text-slate-200"
+                  >
+                    {monitors.length > 0 ? (
+                      monitors.map((m) => (
+                        <option key={m.index} value={m.index}>
+                          {m.name}
+                        </option>
+                      ))
+                    ) : (
+                      <option value={0}>Tela Principal</option>
+                    )}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
                   <label className="text-xs font-medium text-slate-300">Idioma da Transcrição</label>
                   <select
                     value={settings.transcriptionLanguage}
@@ -443,6 +529,311 @@ export function SettingsModal({
                     <option value="auto">Detectar automaticamente</option>
                   </select>
                 </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-medium text-slate-300">
+                    <span>Ganho do Microfone</span>
+                    <span className="font-mono text-emerald-300">{(settings.micGain ?? 1).toFixed(1)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={3.0}
+                    step={0.1}
+                    value={settings.micGain ?? 1.0}
+                    onChange={(e) => updateField('micGain', Number(e.target.value))}
+                    className="w-full accent-emerald-500 cursor-pointer"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs font-medium text-slate-300">
+                    <span>Ganho do Áudio do Sistema</span>
+                    <span className="font-mono text-indigo-300">{(settings.systemGain ?? 1).toFixed(1)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={3.0}
+                    step={0.1}
+                    value={settings.systemGain ?? 1.0}
+                    onChange={(e) => updateField('systemGain', Number(e.target.value))}
+                    className="w-full accent-indigo-500 cursor-pointer"
+                  />
+                </div>
+
+                <label className="col-span-full flex items-center gap-2 text-xs text-slate-300 cursor-pointer bg-[#0B0D12] border border-white/[0.06] rounded-xl p-3">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoNormalizeAsrAudio ?? true}
+                    onChange={(e) => updateField('autoNormalizeAsrAudio', e.target.checked)}
+                    className="accent-indigo-500"
+                  />
+                  <span>
+                    Pré-processar volume automaticamente na transcrição e diarização (aumenta áudios baixos sem distorcer)
+                  </span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {tab === 'advanced' && (
+            <div className="space-y-4">
+              <div className="bg-[#0B0D12] border border-white/[0.06] rounded-xl p-4 space-y-3">
+                <div className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider">
+                  Pré-processamento de Áudio (Pré-ASR)
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-slate-300">
+                      <span>Volume alvo (RMS)</span>
+                      <span className="font-mono text-indigo-300">
+                        {(settings.asrTargetRms ?? 0.15).toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.08}
+                      max={0.25}
+                      step={0.01}
+                      value={settings.asrTargetRms ?? 0.15}
+                      onChange={(e) => updateField('asrTargetRms', Number(e.target.value))}
+                      className="w-full accent-indigo-500 cursor-pointer"
+                    />
+                    <p className="text-[10px] text-slate-500">Padrão 0.15 (-16.5 dBFS)</p>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-slate-300">
+                      <span>Ganho máx. auto</span>
+                      <span className="font-mono text-indigo-300">
+                        {(settings.asrMaxGain ?? 10).toFixed(0)}x
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={2}
+                      max={20}
+                      step={1}
+                      value={settings.asrMaxGain ?? 10}
+                      onChange={(e) => updateField('asrMaxGain', Number(e.target.value))}
+                      className="w-full accent-indigo-500 cursor-pointer"
+                    />
+                    <p className="text-[10px] text-slate-500">Limite em falas muito baixas</p>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-slate-300 block">Filtro passa-alta</label>
+                    <select
+                      value={settings.asrHighpassHz ?? 75}
+                      onChange={(e) => updateField('asrHighpassHz', Number(e.target.value))}
+                      className="w-full bg-[#111520] border border-white/[0.06] rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+                    >
+                      <option value={0}>Desligado</option>
+                      <option value={60}>60 Hz (suave)</option>
+                      <option value={75}>75 Hz (padrão)</option>
+                      <option value={100}>100 Hz (anti-zumbido)</option>
+                      <option value={120}>120 Hz (foco vocal)</option>
+                    </select>
+                    <p className="text-[10px] text-slate-500">Remove graves de vento/ar</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-[#0B0D12] border border-white/[0.06] rounded-xl p-4 space-y-3">
+                <div className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider">
+                  Decodificação & Precisão do Modelo
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="space-y-1">
+                    <label className="text-slate-300 block">Estratégia de decodificação</label>
+                    <select
+                      value={settings.asrDecodingMethod ?? 'greedy_search'}
+                      onChange={(e) => updateField('asrDecodingMethod', e.target.value)}
+                      className="w-full bg-[#111520] border border-white/[0.06] rounded-lg px-2.5 py-1.5 text-slate-200"
+                    >
+                      <option value="greedy_search">Greedy Search (mais rápido)</option>
+                      <option value="modified_beam_search">Modified Beam Search (mais preciso)</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-slate-300">
+                      <span>Beam Size (caminhos ativos)</span>
+                      <span className="font-mono text-indigo-300">{settings.asrBeamSize ?? 4}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={2}
+                      max={10}
+                      step={1}
+                      disabled={(settings.asrDecodingMethod ?? 'greedy_search') !== 'modified_beam_search'}
+                      value={settings.asrBeamSize ?? 4}
+                      onChange={(e) => updateField('asrBeamSize', Number(e.target.value))}
+                      className="w-full accent-indigo-500 cursor-pointer disabled:opacity-40"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-slate-300">
+                      <span>Janela máx. de fala</span>
+                      <span className="font-mono text-indigo-300">
+                        {(settings.asrSpeechWindowMaxSec ?? 18).toFixed(0)}s
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={10}
+                      max={30}
+                      step={2}
+                      value={settings.asrSpeechWindowMaxSec ?? 18}
+                      onChange={(e) => updateField('asrSpeechWindowMaxSec', Number(e.target.value))}
+                      className="w-full accent-indigo-500 cursor-pointer"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-slate-300 block">Threads de CPU (ONNX)</label>
+                    <select
+                      value={settings.asrThreads ?? 0}
+                      onChange={(e) => updateField('asrThreads', Number(e.target.value))}
+                      className="w-full bg-[#111520] border border-white/[0.06] rounded-lg px-2.5 py-1.5 text-slate-200"
+                    >
+                      <option value={0}>Automático ({hardware.recommendedThreads} threads)</option>
+                      {[2, 4, 6, 8, 12].map((n) => (
+                        <option key={n} value={n}>
+                          {n} threads
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 text-xs">
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settings.cohereUsePunct ?? true}
+                      onChange={(e) => updateField('cohereUsePunct', e.target.checked)}
+                      className="accent-indigo-500"
+                    />
+                    <span>Pontuação automática (Cohere)</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={settings.cohereUseItn ?? true}
+                      onChange={(e) => updateField('cohereUseItn', e.target.checked)}
+                      className="accent-indigo-500"
+                    />
+                    <span>Formatar números/datas ITN (Cohere 2B)</span>
+                  </label>
+                </div>
+
+                <div className="space-y-1.5 pt-1 text-xs">
+                  <div className="flex items-center justify-between text-slate-300">
+                    <span>Palavras-chave / Hotwords (1 por linha — usa Beam Search)</span>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      Peso {(settings.asrHotwordsScore ?? 1.5).toFixed(1)}
+                    </span>
+                  </div>
+                  <div className="flex items-start gap-2">
+                    <textarea
+                      rows={2}
+                      value={settings.asrHotwords ?? ''}
+                      onChange={(e) => updateField('asrHotwords', e.target.value)}
+                      placeholder="Ex.: GravadorPP&#10;Kubernetes"
+                      className="flex-1 bg-[#111520] border border-white/[0.06] rounded-lg px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-600 focus:outline-none"
+                    />
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={4.5}
+                      step={0.5}
+                      value={settings.asrHotwordsScore ?? 1.5}
+                      onChange={(e) => updateField('asrHotwordsScore', Number(e.target.value))}
+                      title="Peso das hotwords"
+                      className="w-24 mt-2 accent-indigo-500 cursor-pointer"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-[#0B0D12] border border-white/[0.06] rounded-xl p-4 space-y-3">
+                <div className="text-[11px] font-semibold text-slate-300 uppercase tracking-wider">
+                  Diarização (Separação de Pessoas)
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-slate-300">
+                      <span>Threshold de agrupamento</span>
+                      <span className="font-mono text-indigo-300">
+                        {(settings.diarizationThreshold ?? 0.58).toFixed(2)}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.35}
+                      max={0.85}
+                      step={0.02}
+                      value={settings.diarizationThreshold ?? 0.58}
+                      onChange={(e) => updateField('diarizationThreshold', Number(e.target.value))}
+                      className="w-full accent-indigo-500 cursor-pointer"
+                    />
+                    <p className="text-[10px] text-slate-500">
+                      Menor = separa mais vozes; Maior = agrupa mais (padrão 0.58)
+                    </p>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="text-slate-300 block">Quantidade de falantes</label>
+                    <select
+                      value={settings.diarizationNumSpeakers ?? -1}
+                      onChange={(e) => updateField('diarizationNumSpeakers', Number(e.target.value))}
+                      className="w-full bg-[#111520] border border-white/[0.06] rounded-lg px-2.5 py-1.5 text-slate-200"
+                    >
+                      <option value={-1}>Automático (usa Threshold)</option>
+                      {[2, 3, 4, 5, 6, 8].map((n) => (
+                        <option key={n} value={n}>
+                          Fixo em {n} falantes
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-[10px] text-slate-500">
+                      Fixar melhora a precisão quando souber quantas pessoas falam
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  onClick={() =>
+                    onSaveSettings({
+                      ...settings,
+                      asrTargetRms: 0.15,
+                      asrMaxGain: 10.0,
+                      asrHighpassHz: 75.0,
+                      asrDecodingMethod: 'greedy_search',
+                      asrBeamSize: 4,
+                      asrSpeechWindowMaxSec: 18.0,
+                      asrThreads: 0,
+                      asrHotwords: '',
+                      asrHotwordsScore: 1.5,
+                      cohereUsePunct: true,
+                      cohereUseItn: true,
+                      diarizationThreshold: 0.58,
+                      diarizationNumSpeakers: -1,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>Restaurar padrões avançados</span>
+                </button>
               </div>
             </div>
           )}
@@ -514,7 +905,7 @@ export function SettingsModal({
                 <div className="grid grid-cols-2 gap-2 pt-1">
                   <div><strong className="text-slate-200">Ctrl+Shift+R</strong> — Gravar / Parar</div>
                   <div><strong className="text-slate-200">Ctrl+Shift+P</strong> — Pausar / Retomar</div>
-                  <div><strong className="text-slate-200">Ctrl+Shift+M</strong> — Marcar Chunk</div>
+                  <div><strong className="text-slate-200">Ctrl+Shift+M</strong> — Marcar Momento</div>
                   <div><strong className="text-slate-200">Ctrl+Shift+H</strong> — Invisível / Pílula</div>
                 </div>
               </div>

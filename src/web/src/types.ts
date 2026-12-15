@@ -98,6 +98,31 @@ export interface SpeakerAlias {
   displayName: string;
 }
 
+export interface ChunkPreview {
+  startSeconds: number;
+  endSeconds: number;
+}
+
+export interface TranscriptionProgress {
+  recordingId: string;
+  chunkId?: string | null;
+  status: string;
+  percent: number;
+  stage?: string;
+  message: string;
+}
+
+export interface MonitorInfo {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  scaleFactor: number;
+  isPrimary: boolean;
+}
+
 export interface WhisperModelInfo {
   id: string;
   name: string;
@@ -105,6 +130,13 @@ export interface WhisperModelInfo {
   expectedSizeMb: number;
   estimatedRam: string;
   role: string;
+  engine: string;
+  family: string;
+  badge: string;
+  supportsRealtime: boolean;
+  supportsOffline: boolean;
+  supportsKeepWarm: boolean;
+  languages: string;
   description: string;
   isDownloaded: boolean;
   actualSizeBytes: number;
@@ -135,6 +167,8 @@ export interface AppSettings {
   loopbackDeviceId?: string | null;
   micGain: number;
   systemGain: number;
+  autoNormalizeAsrAudio: boolean;
+  selectedMonitorIndex: number;
   realtimeTranscriptionEnabled: boolean;
   separateSpeakersDefault: boolean;
   realtimeModelId: string;
@@ -147,6 +181,20 @@ export interface AppSettings {
   pillX: number;
   pillY: number;
   defaultFolderId: string;
+  recordingsRootDir?: string | null;
+  asrTargetRms: number;
+  asrMaxGain: number;
+  asrHighpassHz: number;
+  asrDecodingMethod: 'greedy_search' | 'modified_beam_search' | string;
+  asrBeamSize: number;
+  asrSpeechWindowMaxSec: number;
+  asrThreads: number;
+  asrHotwords: string;
+  asrHotwordsScore: number;
+  cohereUsePunct: boolean;
+  cohereUseItn: boolean;
+  diarizationThreshold: number;
+  diarizationNumSpeakers: number;
 }
 
 export interface RecordingStatus {
@@ -181,6 +229,7 @@ export interface InitState {
   hardware: HardwareProfile;
   settings: AppSettings;
   devices: AudioDeviceItem[];
+  monitors: MonitorInfo[];
   folders: FolderItem[];
   models: WhisperModelInfo[];
   diarization: DiarizationStatus;

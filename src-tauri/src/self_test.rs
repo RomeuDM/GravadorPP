@@ -1,11 +1,20 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
+use crate::asr_registry::{self, AsrRunOptions};
+use crate::asr_utils;
 use crate::audio_editor;
+use crate::audio_preprocess::{self, PreprocessConfig};
 use crate::audio_recorder::AudioRecorder;
+use crate::cohere_engine;
 use crate::database::DatabaseService;
+use crate::diarization;
 use crate::hardware::detect_hardware;
+use crate::model_manager;
 use crate::models::{AppSettings, RecordingItem, TranscriptRecord, TranscriptSegment};
 use crate::paths::AppPaths;
+use crate::sherpa_asr;
+use crate::sherpa_capi;
 
 pub fn run_self_test() -> anyhow::Result<()> {
     let temp_root = std::env::temp_dir().join(format!(
@@ -115,6 +124,202 @@ pub fn run_self_test() -> anyhow::Result<()> {
             anyhow::bail!("Esperava prune_missing_files == 1 para arquivo apagado no disco, obteve {removed_pruned}");
         }
 
+        // 3d. Teste anti-repetição, sync_storage_folder (subpastas), auto-chunk adaptativo e mel Cohere
+        let loop_segs = vec![
+            TranscriptSegment { start: 2295.0, end: 2300.0, text: "O que é que é a equipe?".into(), speaker: None },
+            TranscriptSegment { start: 2325.0, end: 2330.0, text: "O que é que é a equipe?".into(), speaker: None },
+            TranscriptSegment { start: 2355.0, end: 2360.0, text: "O que é que é a equipe?".into(), speaker: None },
+            TranscriptSegment { start: 2385.0, end: 2390.0, text: "O que é que é a equipe?".into(), speaker: None },
+        ];
+        let dedup = asr_utils::deduplicate_repetitive_segments(loop_segs);
+        if dedup.len() != 1 {
+            anyhow::bail!("deduplicate_repetitive_segments falhou: esperava 1, obteve {}", dedup.len());
+        }
+
+        let adaptive = audio_editor::detect_speech_chunks_by_silence(&wav_path, 0.0, 0.8, 1.0)?;
+        if adaptive.len() < 2 {
+            anyhow::bail!("Auto-chunk adaptativo retornou {} trechos.", adaptive.len());
+        }
+
+        let custom_root = temp_root.join("custom_audios");
+        let sub_dir = custom_root.join("Podcast");
+        std::fs::create_dir_all(&sub_dir)?;
+        std::fs::copy(&wav_path, custom_root.join("raiz.wav"))?;
+        std::fs::copy(&wav_path, sub_dir.join("ep1.wav"))?;
+        db.sync_storage_folder(&hw, &custom_root, None)?;
+        let custom_folders = db.list_folders_for_root(Some(&custom_root))?;
+        let has_pod = custom_folders.iter().any(|f| f.name == "Podcast" && f.recording_count == 1);
+        let has_geral = custom_folders.iter().any(|f| f.id == "folder-geral" && f.recording_count == 1);
+        if !has_pod || !has_geral {
+            anyhow::bail!("sync_storage_folder não refletiu subpasta Podcast + Geral como esperado.");
+        }
+
+        let test_pcm = vec![0.05f32; 16_000];
+        let (mel, mel_frames) = cohere_engine::compute_cohere_mel_128(&test_pcm);
+        if mel_frames != 100 || mel.len() != 128 * mel_frames || mel.iter().any(|v| v.is_nan()) {
+            anyhow::bail!("compute_cohere_mel_128 gerou saída inválida: frames={mel_frames}");
+        }
+
+        // 3e. Teste catálogo unificado de 5 modelos ONNX/Sherpa (sem Whisper), migração de DB, pré-processador customizado e diarização
+        let catalog = model_manager::catalog_models(&paths);
+        if catalog.iter().any(|m| m.engine == "whisper" || m.family == "whisper") {
+            anyhow::bail!("Modelos Whisper descontinuados ainda presentes no catálogo!");
+        }
+        let mut seen_ids = HashSet::new();
+        for m in &catalog {
+            if !seen_ids.insert(m.id.clone()) {
+                anyhow::bail!("ID duplicado no catálogo: {}", m.id);
+            }
+        }
+        for req_id in [
+            "nemotron-3.5-asr-streaming-0.6b-int8",
+            "cohere-transcribe-2.0-nano-int8",
+            "cohere-transcribe-2.0-2b-int8",
+            "parakeet-tdt-0.6b-v3-int8",
+            "parakeet-ultra-int8",
+        ] {
+            if !catalog.iter().any(|m| m.id == req_id) {
+                anyhow::bail!("Modelo esperado ausente no catálogo: {req_id}");
+            }
+        }
+
+        // Testa migração automática de settings legados com Whisper para modelos ONNX
+        let legacy_settings = AppSettings {
+            realtime_model_id: "base-q5_1".into(),
+            robust_model_id: "large-v3-turbo-q5_0".into(),
+            whisper_use_gpu: true,
+            ..Default::default()
+        };
+        db.save_settings(&legacy_settings)?;
+        let migrated = db.get_settings();
+        if migrated.realtime_model_id != "nemotron-3.5-asr-streaming-0.6b-int8"
+            || migrated.robust_model_id != "parakeet-tdt-0.6b-v3-int8"
+            || migrated.whisper_use_gpu
+        {
+            anyhow::bail!(
+                "Migração de configurações Whisper legadas falhou: rt={}, rob={}, gpu={}",
+                migrated.realtime_model_id,
+                migrated.robust_model_id,
+                migrated.whisper_use_gpu
+            );
+        }
+
+        let nemotron_spec = asr_registry::find_spec("nemotron-3.5-asr-streaming-0.6b-int8")
+            .ok_or_else(|| anyhow::anyhow!("Nemotron 3.5 ausente em ASR_CATALOG"))?;
+        if !nemotron_spec.supports_realtime || !nemotron_spec.supports_keep_warm {
+            anyhow::bail!("Nemotron 3.5 deveria suportar realtime e keep_warm.");
+        }
+
+        // Pré-processador: sinal baixo deve receber boost controlado sem clipar; silêncio não deve amplificar; config customizada respeitada
+        let mut quiet_tone: Vec<f32> = (0..16_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin() * 0.015)
+            .collect();
+        let stats_quiet = audio_preprocess::preprocess_pcm_16k_for_asr(&mut quiet_tone, true);
+        let max_after = quiet_tone.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        if stats_quiet.applied_gain <= 2.0 || max_after > 0.98 || stats_quiet.rms_after <= stats_quiet.rms_before {
+            anyhow::bail!("preprocess_pcm_16k_for_asr não normalizou áudio baixo como esperado: gain={}, rms_before={}, rms_after={}, peak={}",
+                stats_quiet.applied_gain, stats_quiet.rms_before, stats_quiet.rms_after, max_after);
+        }
+        let mut custom_tone: Vec<f32> = (0..16_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 220.0 * i as f32 / 16_000.0).sin() * 0.01)
+            .collect();
+        let custom_cfg = PreprocessConfig {
+            auto_normalize: true,
+            target_rms: 0.22,
+            max_gain: 4.0,
+            highpass_hz: 0.0,
+        };
+        let stats_custom = audio_preprocess::preprocess_pcm_16k_with_config(&mut custom_tone, &custom_cfg);
+        if (stats_custom.applied_gain - 4.0).abs() > 0.05 {
+            anyhow::bail!("preprocess_pcm_16k_with_config não respeitou max_gain=4.0: {}", stats_custom.applied_gain);
+        }
+        let mut pure_silence: Vec<f32> = vec![0.0001f32; 8_000];
+        let stats_sil = audio_preprocess::preprocess_pcm_16k_for_asr(&mut pure_silence, true);
+        if (stats_sil.applied_gain - 1.0).abs() > 0.01 {
+            anyhow::bail!("preprocess_pcm_16k_for_asr amplificou silêncio puro: {}", stats_sil.applied_gain);
+        }
+
+        // Parser de diarização + fallback próximo
+        let spans = diarization::parse_diarization_output(
+            "0.50 -- 4.20 speaker_00\n4.35 -- 8.10 speaker_01\n",
+        );
+        if spans.len() != 2 || spans[0].speaker != "Falante 1" || spans[1].speaker != "Falante 2" {
+            anyhow::bail!("parse_diarization_output falhou: {spans:?}");
+        }
+        let mut segs_test = vec![
+            TranscriptSegment { start: 0.7, end: 3.9, text: "Oi".into(), speaker: None },
+            TranscriptSegment { start: 8.3, end: 8.8, text: "Tudo bem".into(), speaker: None },
+        ];
+        diarization::assign_speakers_to_segments(&mut segs_test, &spans, None);
+        if segs_test[0].speaker.as_deref() != Some("Falante 1")
+            || segs_test[1].speaker.as_deref() != Some("Falante 2")
+        {
+            anyhow::bail!("assign_speakers_to_segments falhou: {segs_test:?}");
+        }
+
+        // Probe opcional da Sherpa C-API no ambiente do usuário + inferência ao vivo do Nemotron 3.5 (se instalado)
+        let user_paths = AppPaths::new();
+        let sherpa_capi_ver = sherpa_capi::probe_capi_version(&user_paths);
+        if let Some(ref v) = sherpa_capi_ver {
+            if !v.starts_with("2.0.") {
+                anyhow::bail!("Versão inesperada de sherpa-onnx-c-api.dll: {v}");
+            }
+        }
+        let mut nemotron_sample_text: Option<String> = None;
+        let nemotron_wav = user_paths
+            .models_dir
+            .join("sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11")
+            .join("test_wavs")
+            .join("es.wav");
+        if sherpa_capi_ver.is_some() && nemotron_wav.exists() {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let spec = nemotron_spec;
+            let mdir = user_paths.models_dir.join(spec.file_name);
+            let txt_res = rt.block_on(async {
+                let mut pcm =
+                    asr_utils::load_audio_as_16k_mono_f32(&hw, &paths.temp_dir, &nemotron_wav)
+                        .await?;
+                audio_preprocess::preprocess_pcm_16k_for_asr(&mut pcm, true);
+                let eng = sherpa_capi::SherpaEngine::new(hw.clone());
+                let segs = eng
+                    .transcribe_pcm_f32_with_control(
+                        &user_paths,
+                        spec,
+                        &mdir,
+                        pcm,
+                        "es",
+                        &AsrRunOptions::default(),
+                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        std::sync::Arc::new(|_, _| {}),
+                    )
+                    .await?;
+                eng.stop();
+                let joined = segs
+                    .into_iter()
+                    .map(|s| s.text)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                anyhow::Ok(joined)
+            })?;
+            let low = txt_res.to_lowercase();
+            if txt_res.trim().is_empty()
+                || !low.contains("pregunt")
+                || !low.contains("país")
+            {
+                anyhow::bail!("Nemotron 3.5 C-API retornou texto inesperado: '{txt_res}'");
+            }
+            nemotron_sample_text = Some(txt_res);
+        }
+
+        let parsed_sherpa = sherpa_asr::parse_sherpa_stdout_json_lines(
+            "log line ignore\n{\"text\":\" Olá equipe \"}\n{\"text\":\"Teste Parakeet\"}\n",
+        );
+        if parsed_sherpa != vec!["Olá equipe".to_string(), "Teste Parakeet".to_string()] {
+            anyhow::bail!("parse_sherpa_stdout_json_lines retornou saída inesperada: {parsed_sherpa:?}");
+        }
+
         // 4. Gravação real WASAPI (~1.2s) com faixas separadas _mic e _sys
         let devices = AudioRecorder::list_devices();
         let mut live_dur = 0.0;
@@ -161,6 +366,8 @@ pub fn run_self_test() -> anyhow::Result<()> {
             "liveCaptureBytes": live_bytes,
             "micTrackBytes": mic_bytes,
             "sysTrackBytes": sys_bytes,
+            "sherpaCapiVersion": sherpa_capi_ver,
+            "nemotronSampleText": nemotron_sample_text,
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
         Ok(())

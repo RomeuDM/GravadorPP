@@ -2,75 +2,15 @@ use std::path::Path;
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 
+use crate::asr_registry::{self, AsrDownloadSource};
+use crate::cohere_engine;
 use crate::diarization::{extract_tar_bz2, SHERPA_BIN_URL, SHERPA_EMB_URL, SHERPA_SEG_URL};
 use crate::models::WhisperModelInfo;
 use crate::paths::AppPaths;
+use crate::sherpa_asr;
 
 pub fn catalog_models(paths: &AppPaths) -> Vec<WhisperModelInfo> {
-    let _ = std::fs::create_dir_all(&paths.models_dir);
-    let defs = [
-        (
-            "tiny-q5_1",
-            "Whisper Tiny (Q5_1)",
-            "ggml-tiny-q5_1.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin",
-            32u64,
-            "~95 MB",
-            "realtime",
-            "Ultra-rápido para tempo real em qualquer CPU.",
-        ),
-        (
-            "base-q5_1",
-            "Whisper Base (Q5_1)",
-            "ggml-base-q5_1.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
-            60,
-            "~150 MB",
-            "realtime",
-            "Equilíbrio ideal para tempo real contínuo em PT-BR.",
-        ),
-        (
-            "small-q5_1",
-            "Whisper Small (Q5_1)",
-            "ggml-small-q5_1.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
-            190,
-            "~380 MB",
-            "balanced",
-            "Excelente precisão e velocidade em notebooks com Intel Graphics.",
-        ),
-        (
-            "large-v3-turbo-q5_0",
-            "Whisper Large v3 Turbo (Q5_0)",
-            "ggml-large-v3-turbo-q5_0.bin",
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
-            574,
-            "~950 MB",
-            "robust",
-            "Máxima precisão em português. Carregado na memória somente quando você quiser.",
-        ),
-    ];
-
-    defs.into_iter()
-        .map(|(id, name, file, url, mb, ram, role, desc)| {
-            let local_path = paths.models_dir.join(file);
-            let meta = std::fs::metadata(&local_path).ok();
-            let size = meta.map(|m| m.len()).unwrap_or(0);
-            WhisperModelInfo {
-                id: id.into(),
-                name: name.into(),
-                file_name: file.into(),
-                download_url: url.into(),
-                expected_size_mb: mb,
-                estimated_ram: ram.into(),
-                role: role.into(),
-                description: desc.into(),
-                is_downloaded: size > 1_000_000,
-                actual_size_bytes: size,
-                local_path: local_path.to_string_lossy().to_string(),
-            }
-        })
-        .collect()
+    asr_registry::build_catalog(paths)
 }
 
 pub fn resolve_model(paths: &AppPaths, preferred_id: &str, fallback_role: Option<&str>) -> Option<WhisperModelInfo> {
@@ -79,11 +19,51 @@ pub fn resolve_model(paths: &AppPaths, preferred_id: &str, fallback_role: Option
         return Some(m.clone());
     }
     if let Some(role) = fallback_role {
+        if role == "realtime" {
+            if let Some(m) = models.iter().find(|m| m.supports_realtime && m.is_downloaded) {
+                return Some(m.clone());
+            }
+        }
         if let Some(m) = models.iter().find(|m| m.role == role && m.is_downloaded) {
             return Some(m.clone());
         }
     }
     models.into_iter().find(|m| m.is_downloaded)
+}
+
+pub fn resolve_realtime_model(paths: &AppPaths, preferred_id: &str) -> Option<WhisperModelInfo> {
+    let models = catalog_models(paths);
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.id == preferred_id && m.is_downloaded && m.supports_realtime)
+    {
+        return Some(m.clone());
+    }
+    models
+        .into_iter()
+        .find(|m| m.is_downloaded && m.supports_realtime)
+}
+
+pub async fn download_model_by_id<F>(
+    paths: &AppPaths,
+    model: &WhisperModelInfo,
+    on_progress: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(f64, u64, u64) + Send + Sync + Clone,
+{
+    let spec = asr_registry::find_spec(&model.id)
+        .ok_or_else(|| anyhow::anyhow!("Modelo desconhecido: {}", model.id))?;
+    match spec.source {
+        AsrDownloadSource::SingleFile(url) => {
+            download_file_with_progress(url, Path::new(&model.local_path), spec.expected_size_mb, on_progress).await
+        }
+        AsrDownloadSource::TarBz2Ort(_) => download_cohere_model_bundle(paths, model, on_progress).await,
+        AsrDownloadSource::TarBz2Sherpa(_) => download_sherpa_tarball_model(paths, model, on_progress).await,
+        AsrDownloadSource::HfFilesSherpa { base_url, files } => {
+            download_hf_files_sherpa_model(paths, Path::new(&model.local_path), spec.expected_size_mb, base_url, files, on_progress).await
+        }
+    }
 }
 
 pub async fn download_file_with_progress<F>(
@@ -172,5 +152,145 @@ where
     .await?;
 
     on_progress(100.0, "Diarização pronta!");
+    Ok(())
+}
+
+pub async fn download_cohere_model_bundle<F>(
+    paths: &AppPaths,
+    model: &WhisperModelInfo,
+    on_progress: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(f64, u64, u64) + Send + Sync + Clone,
+{
+    tokio::fs::create_dir_all(&paths.models_dir).await?;
+    let archive = paths.temp_dir.join(format!("{}.tar.bz2", model.id));
+    let expected_bytes = model.expected_size_mb * 1024 * 1024;
+
+    let p1 = on_progress.clone();
+    download_file_with_progress(
+        &model.download_url,
+        &archive,
+        model.expected_size_mb,
+        move |pct, dl, tot| {
+            p1(pct * 0.75, dl, tot);
+        },
+    )
+    .await?;
+
+    on_progress(76.0, expected_bytes, expected_bytes);
+    extract_tar_bz2(&archive, &paths.models_dir)?;
+    let _ = tokio::fs::remove_file(&archive).await;
+
+    if cohere_engine::find_onnxruntime_dll(paths).is_none() {
+        tokio::fs::create_dir_all(&paths.diarization_dir).await?;
+        let ort_archive = paths.temp_dir.join("sherpa-ort-runtime.tar.bz2");
+        let p2 = on_progress.clone();
+        download_file_with_progress(SHERPA_BIN_URL, &ort_archive, 32, move |pct, dl, tot| {
+            p2(78.0 + pct * 0.18, dl, tot);
+        })
+        .await?;
+        extract_tar_bz2(&ort_archive, &paths.diarization_dir)?;
+        let _ = tokio::fs::remove_file(&ort_archive).await;
+    }
+
+    on_progress(100.0, expected_bytes, expected_bytes);
+    Ok(())
+}
+
+async fn ensure_sherpa_offline_runtime<F>(
+    paths: &AppPaths,
+    start_pct: f64,
+    span_pct: f64,
+    expected_total_bytes: u64,
+    on_progress: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(f64, u64, u64) + Send + Sync + Clone,
+{
+    if sherpa_asr::find_sherpa_offline_bin(paths).is_some() {
+        return Ok(());
+    }
+    tokio::fs::create_dir_all(&paths.diarization_dir).await?;
+    let runtime_archive = paths.temp_dir.join("sherpa-offline-runtime.tar.bz2");
+    let p = on_progress.clone();
+    download_file_with_progress(SHERPA_BIN_URL, &runtime_archive, 32, move |pct, _, _| {
+        p(start_pct + pct * span_pct / 100.0, expected_total_bytes, expected_total_bytes);
+    })
+    .await?;
+    extract_tar_bz2(&runtime_archive, &paths.diarization_dir)?;
+    let _ = tokio::fs::remove_file(&runtime_archive).await;
+    Ok(())
+}
+
+pub async fn download_sherpa_tarball_model<F>(
+    paths: &AppPaths,
+    model: &WhisperModelInfo,
+    on_progress: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(f64, u64, u64) + Send + Sync + Clone,
+{
+    tokio::fs::create_dir_all(&paths.models_dir).await?;
+    let archive = paths.temp_dir.join(format!("{}.tar.bz2", model.id));
+    let expected_bytes = model.expected_size_mb * 1024 * 1024;
+
+    let p1 = on_progress.clone();
+    download_file_with_progress(
+        &model.download_url,
+        &archive,
+        model.expected_size_mb,
+        move |pct, dl, tot| {
+            p1(pct * 0.78, dl, tot);
+        },
+    )
+    .await?;
+
+    on_progress(79.0, expected_bytes, expected_bytes);
+    extract_tar_bz2(&archive, &paths.models_dir)?;
+    let _ = tokio::fs::remove_file(&archive).await;
+
+    ensure_sherpa_offline_runtime(paths, 80.0, 19.0, expected_bytes, on_progress.clone()).await?;
+    on_progress(100.0, expected_bytes, expected_bytes);
+    Ok(())
+}
+
+async fn download_hf_files_sherpa_model<F>(
+    paths: &AppPaths,
+    dest_dir: &Path,
+    expected_size_mb: u64,
+    base_url: &str,
+    files: &[(&str, u64)],
+    on_progress: F,
+) -> anyhow::Result<()>
+where
+    F: Fn(f64, u64, u64) + Send + Sync + Clone,
+{
+    tokio::fs::create_dir_all(dest_dir).await?;
+    let total_expected_bytes = expected_size_mb * 1024 * 1024;
+    let base_url = base_url.trim_end_matches('/');
+    let mut completed_bytes: u64 = 0;
+
+    for &(fname, est_mb) in files {
+        let url = format!("{base_url}/{fname}");
+        let dest_file = dest_dir.join(fname);
+        let p_file = on_progress.clone();
+        let base_done = completed_bytes;
+        download_file_with_progress(&url, &dest_file, est_mb, move |_, dl, _| {
+            let cur_total = base_done.saturating_add(dl);
+            let pct = (cur_total as f64 / total_expected_bytes.max(1) as f64 * 92.0).clamp(0.0, 92.0);
+            p_file(pct, cur_total, total_expected_bytes);
+        })
+        .await?;
+        let actual_len = tokio::fs::metadata(&dest_file)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(est_mb * 1024 * 1024);
+        completed_bytes = completed_bytes.saturating_add(actual_len);
+    }
+
+    ensure_sherpa_offline_runtime(paths, 92.0, 7.0, total_expected_bytes, on_progress.clone())
+        .await?;
+    on_progress(100.0, total_expected_bytes, total_expected_bytes);
     Ok(())
 }

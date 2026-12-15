@@ -1,31 +1,30 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Folder,
+  FolderOpen,
   FolderPlus,
   Search,
-  Settings,
   Trash2,
   ExternalLink,
-  Cpu,
   Monitor,
   Sparkles,
   Tag,
   GripVertical,
   Download,
   Copy,
-  Power,
-  Play,
   Scissors,
   ChevronDown,
   ChevronRight,
-  ChevronsDownUp,
-  ChevronsUpDown,
   RefreshCw,
   Undo2,
+  Mic,
+  Volume2,
+  Layers,
 } from 'lucide-react';
 import {
   AppSettings,
   ChunkItem,
+  ChunkPreview,
   DiarizationStatus,
   FolderItem,
   InitState,
@@ -33,6 +32,7 @@ import {
   RecordingItem,
   RecordingStatus,
   TranscriptRecord,
+  TranscriptionProgress,
   WhisperEngineStatus,
   WhisperModelInfo,
 } from './types';
@@ -41,7 +41,6 @@ import { RecorderBar } from './components/RecorderBar';
 import { WaveformEditor } from './components/WaveformEditor';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import { ChunksPanel } from './components/ChunksPanel';
-import { RecordingsTree } from './components/RecordingsTree';
 import { SettingsModal } from './components/SettingsModal';
 
 export default function App() {
@@ -65,8 +64,6 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [recordings, setRecordings] = useState<RecordingItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [activeChunkId, setActiveChunkId] = useState<string | null>(null);
-  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [selectionRequest, setSelectionRequest] = useState<{
     recordingId: string;
     start: number;
@@ -79,6 +76,7 @@ export default function App() {
   const searchQueryRef = useRef<string>('');
   const justDraggedRef = useRef<boolean>(false);
   const refreshSeqRef = useRef<number>(0);
+  const detailsSeqRef = useRef<number>(0);
 
   selectedIdRef.current = selectedId;
   activeFolderIdRef.current = activeFolderId;
@@ -92,8 +90,12 @@ export default function App() {
     canUndo: boolean;
   } | null>(null);
 
-  const [activeDetailTab, setActiveDetailTab] = useState<'transcript' | 'chunks'>('transcript');
+  const [chunksDrawerOpen, setChunksDrawerOpen] = useState(false);
   const [showMetaFields, setShowMetaFields] = useState(false);
+  const [previewIntervals, setPreviewIntervals] = useState<ChunkPreview[]>([]);
+  const [previewSensitivity, setPreviewSensitivity] = useState<
+    'conservative' | 'balanced' | 'sensitive'
+  >('balanced');
 
   const [editTitle, setEditTitle] = useState('');
   const [editNotes, setEditNotes] = useState('');
@@ -103,7 +105,7 @@ export default function App() {
 
   const [realtimeLiveText, setRealtimeLiveText] = useState('');
   const [transcriptionProgress, setTranscriptionProgress] = useState<
-    Record<string, { status: string; message: string }>
+    Record<string, TranscriptionProgress>
   >({});
   const [downloadProgress, setDownloadProgress] = useState<
     Record<string, { percent: number; error?: string }>
@@ -118,6 +120,7 @@ export default function App() {
   const [newFolderName, setNewFolderName] = useState('');
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [modelActionPending, setModelActionPending] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; undoRecId?: string } | null>(null);
 
@@ -161,18 +164,23 @@ export default function App() {
       bridge.on('recordings_changed', () => {
         refreshList();
       }),
-      bridge.on(
-        'transcription_progress',
-        (d: { recordingId: string; status: string; message: string }) => {
-          setTranscriptionProgress((prev) => ({
-            ...prev,
-            [d.recordingId]: { status: d.status, message: d.message },
-          }));
-          if (d.status === 'done') {
-            refreshList();
-          }
+      bridge.on('transcription_progress', (d: TranscriptionProgress) => {
+        const key = d.chunkId ? `chunk:${d.chunkId}` : `rec:${d.recordingId}`;
+        setTranscriptionProgress((prev) => ({
+          ...prev,
+          [key]: {
+            recordingId: d.recordingId,
+            chunkId: d.chunkId,
+            status: d.status,
+            percent: d.percent ?? 0,
+            stage: d.stage,
+            message: d.message,
+          },
+        }));
+        if (d.status === 'done' || d.status === 'cancelled' || d.status === 'error') {
+          refreshList();
         }
-      ),
+      }),
       bridge.on(
         'download_progress',
         (d: {
@@ -233,6 +241,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    setPreviewIntervals([]);
+    setChunksDrawerOpen(false);
     if (!selectedId) {
       setDetails(null);
       return;
@@ -330,18 +340,18 @@ export default function App() {
     } else if (list.length > 0) {
       selectedIdRef.current = list[0].id;
       setSelectedId(list[0].id);
-      setActiveChunkId(null);
     } else {
       selectedIdRef.current = null;
       setSelectedId(null);
-      setActiveChunkId(null);
       setDetails(null);
     }
   }
 
   async function loadDetails(recordingId: string) {
+    const seq = ++detailsSeqRef.current;
     try {
       const res = await bridge.call<typeof details>('get_recording_details', { recordingId });
+      if (seq !== detailsSeqRef.current) return;
       if (res) {
         setDetails(res);
         setEditTitle(res.recording.title);
@@ -353,7 +363,9 @@ export default function App() {
         }
       }
     } catch {
-      setDetails(null);
+      if (seq === detailsSeqRef.current) {
+        setDetails(null);
+      }
     }
   }
 
@@ -388,7 +400,6 @@ export default function App() {
     if (rec) {
       selectedIdRef.current = rec.id;
       setSelectedId(rec.id);
-      setActiveChunkId(null);
       await refreshList(rec.id);
     } else {
       await refreshList();
@@ -407,14 +418,14 @@ export default function App() {
         .map((t) => t.trim())
         .filter(Boolean),
     });
-    await refreshList();
+    await refreshList(details.recording.id);
   }
 
   async function handleMoveToFolder(recordingId: string, folderId: string) {
     await bridge.call('update_recording', { recordingId, folderId });
     const folderName = init?.folders.find((f) => f.id === folderId)?.name || 'pasta';
     showToast(`Movido para "${folderName}"`);
-    await refreshList();
+    await refreshList(recordingId);
   }
 
   async function handleDeleteRecording(id: string) {
@@ -422,7 +433,6 @@ export default function App() {
       selectedIdRef.current = null;
       setSelectedId(null);
       setDetails(null);
-      setActiveChunkId(null);
     }
     await bridge.call('delete_recording', { recordingId: id });
     await refreshList();
@@ -443,32 +453,21 @@ export default function App() {
     });
   }
 
-  async function handleExportChunkFile(chunk: ChunkItem) {
-    const savedPath = await bridge.call<string | null>('export_media_file', {
-      sourcePath: chunk.filePath,
-      suggestedName: chunk.title,
-      format: chunk.format,
-    });
-    if (savedPath) showToast(`Chunk exportado para: ${savedPath}`);
-  }
-
-  async function handleCopyChunkFile(chunk: ChunkItem) {
-    await bridge.call('copy_file_to_clipboard', { path: chunk.filePath });
-    showToast('Arquivo copiado! Cole com Ctrl+V em qualquer pasta ou app.');
-  }
-
-  async function handleDeleteChunkFromTree(chunkId: string) {
-    await bridge.call('delete_chunk', { chunkId });
-    if (activeChunkId === chunkId) setActiveChunkId(null);
-    await refreshList();
-  }
-
   async function handleCreateFolder() {
     if (!newFolderName.trim()) return;
-    const f = await bridge.call('create_folder', { name: newFolderName.trim() });
+    const f = await bridge.call<FolderItem>('create_folder', { name: newFolderName.trim() });
     setNewFolderName('');
     setShowNewFolder(false);
-    setInit((prev) => (prev ? { ...prev, folders: [...prev.folders, f] } : prev));
+    setInit((prev) =>
+      prev
+        ? {
+            ...prev,
+            folders: prev.folders.some((x) => x.id === f.id)
+              ? prev.folders
+              : [...prev.folders, f],
+          }
+        : prev
+    );
   }
 
   async function handleDeleteFolder(folderId: string) {
@@ -479,6 +478,32 @@ export default function App() {
     }
     setInit((prev) => (prev ? { ...prev, folders: next } : prev));
     await refreshList();
+  }
+
+  async function handleSelectRootDir() {
+    const res = await bridge.call<InitState | null>('select_recordings_root_dir');
+    if (res) {
+      setInit(res);
+      setRecordings(res.recordings);
+      activeFolderIdRef.current = 'all';
+      setActiveFolderId('all');
+      const nextSel = res.recordings[0]?.id ?? null;
+      selectedIdRef.current = nextSel;
+      setSelectedId(nextSel);
+      showToast('Pasta raiz sincronizada com suas subpastas!');
+    }
+  }
+
+  async function handleResetRootDir() {
+    const res = await bridge.call<InitState>('reset_recordings_root_dir');
+    setInit(res);
+    setRecordings(res.recordings);
+    activeFolderIdRef.current = 'all';
+    setActiveFolderId('all');
+    const nextSel = res.recordings[0]?.id ?? null;
+    selectedIdRef.current = nextSel;
+    setSelectedId(nextSel);
+    showToast('Pasta padrão restaurada.');
   }
 
   async function handleSaveSettings(updated: AppSettings) {
@@ -499,33 +524,66 @@ export default function App() {
     showToast('Arquivo copiado! Cole com Ctrl+V em qualquer pasta ou app.');
   }
 
+  async function handlePreviewAutoChunks(
+    sens: 'conservative' | 'balanced' | 'sensitive' = previewSensitivity
+  ) {
+    if (!details) return;
+    setPreviewSensitivity(sens);
+    const minSilenceSeconds = sens === 'conservative' ? 3.5 : sens === 'sensitive' ? 1.5 : 2.5;
+    const minChunkSeconds = sens === 'conservative' ? 10.0 : sens === 'sensitive' ? 5.0 : 8.0;
+    try {
+      const ivs = await bridge.call<ChunkPreview[]>('preview_auto_chunks', {
+        recordingId: details.recording.id,
+        minSilenceSeconds,
+        minChunkSeconds,
+      });
+      setPreviewIntervals(ivs);
+      if (ivs.length === 0) {
+        showToast('Nenhum trecho separado detectado neste áudio.');
+      }
+    } catch (err: any) {
+      setErrorBanner(String(err));
+    }
+  }
+
+  async function handleConfirmPreview() {
+    if (!details || previewIntervals.length === 0) return;
+    const rid = details.recording.id;
+    await bridge.call('apply_auto_chunks', {
+      recordingId: rid,
+      intervals: previewIntervals,
+    });
+    const createdLen = previewIntervals.length;
+    setPreviewIntervals([]);
+    setChunksDrawerOpen(true);
+    await refreshList(rid);
+    showToast(`${createdLen} recortes criados.`);
+  }
+
   const hasRealtimeModel = useMemo(
-    () => Boolean(init?.models.some((m) => m.isDownloaded)),
+    () => Boolean(init?.models.some((m) => m.supportsRealtime && m.isDownloaded)),
     [init?.models]
   );
 
   const firstDownloadedModelId = useMemo(
     () =>
       init?.models.find((m) => m.id === init.settings.robustModelId && m.isDownloaded)?.id ||
+      init?.models.find((m) => m.id === init.settings.realtimeModelId && m.isDownloaded)?.id ||
       init?.models.find((m) => m.isDownloaded)?.id,
-    [init?.models, init?.settings.robustModelId]
-  );
-
-  const recordingsWithChunks = useMemo(
-    () => recordings.filter((r) => (r.chunks?.length || 0) > 0),
-    [recordings]
-  );
-
-  const allExpanded = useMemo(
-    () =>
-      recordingsWithChunks.length > 0 &&
-      recordingsWithChunks.every((r) => Boolean(expandedIds[r.id])),
-    [recordingsWithChunks, expandedIds]
+    [init?.models, init?.settings.robustModelId, init?.settings.realtimeModelId]
   );
 
   const totalRecordingsCount = useMemo(
     () => init?.folders.reduce((acc, f) => acc + f.recordingCount, 0) ?? recordings.length,
     [init?.folders, recordings.length]
+  );
+
+  const isModelExecuting = useMemo(
+    () =>
+      Object.values(transcriptionProgress).some(
+        (p) => p.status === 'queued' || p.status === 'running' || p.status === 'cancelling'
+      ),
+    [transcriptionProgress]
   );
 
   if (!init || !status || !whisperEngine) {
@@ -536,18 +594,50 @@ export default function App() {
     );
   }
 
+  const rootDisplayName = init.settings.recordingsRootDir
+    ? init.settings.recordingsRootDir.split(/[/\\]/).filter(Boolean).pop() ||
+      init.settings.recordingsRootDir
+    : 'Padrão';
+
   return (
     <div className="h-screen flex flex-col bg-[#0B0D12] text-slate-100 overflow-hidden">
       <RecorderBar
         status={status}
         audioLevel={audioLevel}
         hasRealtimeModel={hasRealtimeModel}
+        whisperEngine={whisperEngine}
+        firstDownloadedModelId={firstDownloadedModelId}
+        isModelBusy={modelActionPending}
+        isModelExecuting={isModelExecuting}
+        monitors={init.monitors || []}
+        selectedMonitorIndex={init.settings.selectedMonitorIndex ?? 0}
+        onSelectMonitor={(idx) => handleSaveSettings({ ...init.settings, selectedMonitorIndex: idx })}
         onToggleSource={handleToggleSource}
         onStart={handleStartRecording}
         onStop={handleStopRecording}
         onPauseToggle={() => bridge.call('pause_recording')}
         onAddMarker={() => bridge.call('add_marker')}
         onToggleRealtime={(en) => bridge.call('set_realtime_enabled', { enabled: en })}
+        onLoadModel={async () => {
+          if (!firstDownloadedModelId) return;
+          setModelActionPending(true);
+          try {
+            await bridge.call('warmup_whisper', { modelId: firstDownloadedModelId });
+          } catch (err: any) {
+            setErrorBanner(String(err));
+          } finally {
+            setModelActionPending(false);
+          }
+        }}
+        onUnloadModel={async () => {
+          setModelActionPending(true);
+          try {
+            await bridge.call('unload_whisper');
+          } finally {
+            setModelActionPending(false);
+          }
+        }}
+        onOpenSettings={() => setSettingsOpen(true)}
         onSwitchToPill={() => bridge.call('switch_to_pill')}
         onEnterInvisible={() => bridge.call('enter_invisible')}
       />
@@ -571,70 +661,86 @@ export default function App() {
         </div>
       )}
 
+      {/* Layout limpo em 2 colunas: Biblioteca (Esquerda) + Editor/Transcrição amplos (Direita) */}
       <div className="flex-1 flex min-h-0">
-        {/* Sidebar esquerda: Busca + Pastas (Drag & Drop target) + Status Whisper */}
-        <aside className="w-60 border-r border-white/[0.06] bg-[#0E1118] flex flex-col justify-between p-3 shrink-0">
-          <div className="space-y-4 overflow-y-auto">
+        <aside className="w-80 border-r border-white/[0.06] bg-[#0D1017] flex flex-col min-h-0 shrink-0">
+          {/* Busca + Pastas (alvos de drag & drop) */}
+          <div className="p-3 border-b border-white/[0.06] space-y-2.5 bg-[#0E1118]">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Buscar áudio, pessoa..."
-                className="w-full bg-[#0B0D12] border border-white/[0.06] rounded-xl pl-8 pr-3 py-2 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                placeholder="Buscar áudio, pessoa ou texto..."
+                className="w-full bg-[#0B0D12] border border-white/[0.06] rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
               />
             </div>
 
-            <div className="space-y-1">
-              <div className="flex items-center justify-between px-2 text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
-                <span>Pastas</span>
+            <div className="flex items-center justify-between gap-1 text-[11px]">
+              <span className="font-semibold text-slate-500 uppercase tracking-wider truncate">
+                Pastas • <span className="text-slate-400 normal-case">{rootDisplayName}</span>
+              </span>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  onClick={handleSelectRootDir}
+                  title="Selecionar pasta raiz dos áudios (reflete subpastas)"
+                  className="p-1 rounded hover:bg-white/[0.06] text-slate-400 hover:text-indigo-300 cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                </button>
                 <button
                   onClick={() => setShowNewFolder((v) => !v)}
-                  className="hover:text-slate-200 cursor-pointer"
-                  title="Nova pasta"
+                  title="Nova subpasta"
+                  className="p-1 rounded hover:bg-white/[0.06] text-slate-400 hover:text-slate-100 cursor-pointer"
                 >
                   <FolderPlus className="w-3.5 h-3.5" />
                 </button>
+                <button
+                  onClick={() => refreshList()}
+                  title="Sincronizar pasta e subpastas"
+                  className="p-1 rounded hover:bg-white/[0.06] text-slate-400 hover:text-slate-100 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
               </div>
+            </div>
 
-              {showNewFolder && (
-                <div className="flex gap-1 px-1 py-1">
-                  <input
-                    type="text"
-                    value={newFolderName}
-                    onChange={(e) => setNewFolderName(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && handleCreateFolder()}
-                    placeholder="Nome da pasta"
-                    className="flex-1 bg-[#0B0D12] border border-slate-700 rounded-lg px-2 py-1 text-xs"
-                  />
-                  <button
-                    onClick={handleCreateFolder}
-                    className="px-2 py-1 rounded-lg bg-indigo-600 text-xs text-white cursor-pointer"
-                  >
-                    OK
-                  </button>
-                </div>
-              )}
+            {showNewFolder && (
+              <div className="flex gap-1">
+                <input
+                  type="text"
+                  value={newFolderName}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleCreateFolder()}
+                  placeholder="Nome da subpasta"
+                  className="flex-1 bg-[#0B0D12] border border-slate-700 rounded-lg px-2 py-1 text-xs"
+                />
+                <button
+                  onClick={handleCreateFolder}
+                  className="px-2.5 py-1 rounded-lg bg-indigo-600 text-xs text-white cursor-pointer"
+                >
+                  OK
+                </button>
+              </div>
+            )}
 
+            {/* Chips de pastas compactos (Drop targets) */}
+            <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
               <button
                 onClick={() => {
                   activeFolderIdRef.current = 'all';
                   setActiveFolderId('all');
                 }}
-                className={`w-full flex items-center justify-between px-2.5 py-2 rounded-xl text-xs transition cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] transition cursor-pointer ${
                   activeFolderId === 'all'
-                    ? 'bg-indigo-600/20 text-indigo-300 font-medium'
-                    : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
+                    ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40 font-medium'
+                    : 'bg-[#0B0D12] text-slate-400 border border-white/[0.06] hover:text-slate-200'
                 }`}
               >
-                <span className="flex items-center gap-2">
-                  <Folder className="w-3.5 h-3.5" />
-                  <span>Todas</span>
-                </span>
-                <span className="text-[10px] text-slate-500 font-mono">
-                  {totalRecordingsCount}
-                </span>
+                <Folder className="w-3 h-3" />
+                <span>Todas</span>
+                <span className="font-mono text-[10px] opacity-70">{totalRecordingsCount}</span>
               </button>
 
               {init.folders.map((f) => {
@@ -643,12 +749,12 @@ export default function App() {
                   <div
                     key={f.id}
                     data-folder-drop-id={f.id}
-                    className={`group flex items-center justify-between rounded-xl px-2.5 py-2 text-xs transition ${
+                    className={`group inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition ${
                       isDropTarget
-                        ? 'bg-indigo-500/30 border border-indigo-400 text-white shadow-lg shadow-indigo-500/20 scale-[1.01]'
+                        ? 'bg-indigo-500/35 border border-indigo-400 text-white shadow-lg shadow-indigo-500/20 scale-[1.03]'
                         : activeFolderId === f.id
-                          ? 'bg-indigo-600/20 text-indigo-300 font-medium border border-transparent'
-                          : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200 border border-transparent'
+                          ? 'bg-indigo-600/25 text-indigo-200 border border-indigo-500/40 font-medium'
+                          : 'bg-[#0B0D12] text-slate-400 border border-white/[0.06] hover:text-slate-200'
                     }`}
                   >
                     <button
@@ -656,195 +762,146 @@ export default function App() {
                         activeFolderIdRef.current = f.id;
                         setActiveFolderId(f.id);
                       }}
-                      className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                      className="inline-flex items-center gap-1.5 cursor-pointer"
                     >
                       <span
-                        className="w-2 h-2 rounded-full shrink-0"
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
                         style={{ backgroundColor: f.color }}
                       />
-                      <span className="truncate">{f.name}</span>
+                      <span className="max-w-[110px] truncate">{f.name}</span>
+                      <span className="font-mono text-[10px] opacity-70">{f.recordingCount}</span>
                     </button>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <span className="text-[10px] text-slate-500 font-mono">
-                        {f.recordingCount}
-                      </span>
-                      {f.id !== 'folder-geral' && (
-                        <button
-                          onClick={() => handleDeleteFolder(f.id)}
-                          title="Excluir pasta"
-                          className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-400 cursor-pointer"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
+                    {f.id !== 'folder-geral' && (
+                      <button
+                        onClick={() => handleDeleteFolder(f.id)}
+                        title="Excluir pasta"
+                        className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-rose-400 cursor-pointer ml-0.5"
+                      >
+                        <Trash2 className="w-2.5 h-2.5" />
+                      </button>
+                    )}
                   </div>
                 );
               })}
-              <div className="text-[10px] text-slate-600 px-2 pt-1">
-                Arraste gravações para uma pasta para organizar.
-              </div>
             </div>
           </div>
 
-          <div className="space-y-2 pt-3 border-t border-white/[0.06]">
-            {/* Card compacto de status Whisper + carregar/descarregar */}
-            <div className="bg-[#0B0D12] border border-white/[0.06] rounded-xl p-2.5 text-[11px] space-y-2 text-slate-400">
-              <div className="flex items-center justify-between gap-1">
-                <div className="flex items-center gap-1.5 text-slate-200 font-medium min-w-0">
-                  <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                  <span className="truncate">{init.hardware.recommendedVideoEncoder}</span>
-                </div>
-                {init.hardware.hasVulkan && (
-                  <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 shrink-0">
-                    Vulkan
-                  </span>
-                )}
+          {/* Lista limpa de gravações (sem árvore de chunks poluindo) */}
+          <div className="px-3.5 py-2 border-b border-white/[0.04] flex items-center justify-between text-[11px] text-slate-500">
+            <span>Gravações ({recordings.length})</span>
+            <span className="text-[10px] text-slate-600">Arraste p/ pasta acima</span>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+            {recordings.length === 0 ? (
+              <div className="text-xs text-slate-500 text-center py-12 px-4">
+                Nenhuma gravação encontrada nesta pasta.
               </div>
+            ) : (
+              recordings.map((r) => {
+                const selected = selectedId === r.id;
+                const isDragging = dragState?.active && dragState.recId === r.id;
+                const folder = init.folders.find((f) => f.id === r.folderId);
+                const prog = transcriptionProgress[`rec:${r.id}`];
+                const isRecBusy =
+                  prog?.status === 'queued' ||
+                  prog?.status === 'running' ||
+                  r.transcriptStatus === 'queued' ||
+                  r.transcriptStatus === 'running';
 
-              <div className="flex items-center justify-between gap-1.5">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${
-                      whisperEngine.state === 'ready'
-                        ? 'bg-emerald-400'
-                        : whisperEngine.state === 'loading'
-                          ? 'bg-amber-400 animate-pulse'
-                          : 'bg-slate-600'
-                    }`}
-                  />
-                  <span className="truncate text-[11px]">
-                    {whisperEngine.state === 'ready'
-                      ? whisperEngine.loadedModelId
-                      : 'Modelo descarregado'}
-                  </span>
-                </div>
+                const ModeIcon =
+                  r.mode === 'mic'
+                    ? Mic
+                    : r.mode === 'system'
+                      ? Volume2
+                      : r.mode === 'screen'
+                        ? Monitor
+                        : Layers;
 
-                {whisperEngine.state === 'ready' ? (
-                  <button
-                    onClick={() => bridge.call('unload_whisper')}
-                    title="Descarregar modelo da RAM"
-                    className="p-1 rounded bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 cursor-pointer shrink-0"
+                return (
+                  <div
+                    key={r.id}
+                    onPointerDown={(e) => handleStartFolderDrag(e, r)}
+                    onClick={() => {
+                      if (justDraggedRef.current) return;
+                      selectedIdRef.current = r.id;
+                      setSelectedId(r.id);
+                    }}
+                    className={`rounded-xl border p-2.5 transition cursor-pointer select-none ${
+                      selected
+                        ? 'bg-indigo-600/15 border-indigo-500/45'
+                        : 'bg-[#11151F] border-white/[0.04] hover:border-slate-700'
+                    } ${isDragging ? 'opacity-45 ring-1 ring-indigo-400/50' : ''}`}
                   >
-                    <Power className="w-3 h-3" />
-                  </button>
-                ) : (
-                  firstDownloadedModelId && (
-                    <button
-                      onClick={() =>
-                        bridge.call('warmup_whisper', { modelId: firstDownloadedModelId })
-                      }
-                      title={`Carregar ${firstDownloadedModelId}`}
-                      className="p-1 rounded bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-300 cursor-pointer shrink-0"
-                    >
-                      <Play className="w-3 h-3" />
-                    </button>
-                  )
-                )}
-              </div>
-            </div>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <button
+                          type="button"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            bridge.call('start_file_drag', { path: r.filePath }).catch(() => {});
+                          }}
+                          title="Arrastar arquivo para Windows Explorer, Teams, Desktop..."
+                          className="p-0.5 text-slate-600 hover:text-indigo-300 cursor-grab active:cursor-grabbing shrink-0"
+                        >
+                          <GripVertical className="w-3.5 h-3.5" />
+                        </button>
+                        <ModeIcon className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                        <span className="text-xs font-semibold text-slate-100 truncate">
+                          {r.title}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[11px] text-slate-400 shrink-0">
+                        {formatDuration(r.durationSeconds)}
+                      </span>
+                    </div>
 
-            <button
-              onClick={() => setSettingsOpen(true)}
-              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-slate-800/70 hover:bg-slate-700/80 text-xs font-medium text-slate-200 transition cursor-pointer"
-            >
-              <Settings className="w-3.5 h-3.5" />
-              <span>Modelos & Ajustes</span>
-            </button>
+                    <div className="flex items-center justify-between mt-1.5 pl-5 text-[11px] text-slate-500">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span>{formatBytes(r.sizeBytes)}</span>
+                        {activeFolderId === 'all' && folder && (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-slate-400 truncate max-w-[85px]">
+                            <span
+                              className="w-1.5 h-1.5 rounded-full shrink-0"
+                              style={{ backgroundColor: folder.color }}
+                            />
+                            <span className="truncate">{folder.name}</span>
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {r.chunkCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-300 text-[10px]">
+                            {r.chunkCount} rec.
+                          </span>
+                        )}
+                        {isRecBusy ? (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 text-[10px] font-mono">
+                            {prog?.percent ?? 5}%
+                          </span>
+                        ) : (
+                          r.transcriptStatus === 'done' && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
+                              Transcrito
+                            </span>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
           </div>
         </aside>
 
-        {/* Lista agrupada de gravações + chunks */}
-        <section className="w-80 border-r border-white/[0.06] bg-[#0D1017] flex flex-col min-h-0 shrink-0">
-          <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-slate-300">
-              Gravações ({recordings.length})
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                disabled={recordingsWithChunks.length === 0}
-                onClick={() => {
-                  if (allExpanded) {
-                    setExpandedIds({});
-                  } else {
-                    setExpandedIds(
-                      Object.fromEntries(recordingsWithChunks.map((r) => [r.id, true]))
-                    );
-                  }
-                }}
-                title={allExpanded ? 'Retrair todos os chunks' : 'Expandir todos os chunks'}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] transition ${
-                  recordingsWithChunks.length === 0
-                    ? 'text-slate-600 opacity-40 cursor-not-allowed'
-                    : 'text-slate-300 bg-white/[0.04] hover:bg-white/[0.08] cursor-pointer'
-                }`}
-              >
-                {allExpanded ? (
-                  <>
-                    <ChevronsDownUp className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>Retrair</span>
-                  </>
-                ) : (
-                  <>
-                    <ChevronsUpDown className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>Expandir</span>
-                  </>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => refreshList()}
-                title="Sincronizar pastas e arquivos"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] cursor-pointer transition"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-          <RecordingsTree
-            recordings={recordings}
-            folders={init.folders}
-            activeFolderId={activeFolderId}
-            selectedId={selectedId}
-            activeChunkId={activeChunkId}
-            draggingRecordingId={dragState?.active ? dragState.recId : null}
-            expandedIds={expandedIds}
-            mediaBaseUrl={status.mediaBaseUrl}
-            onSelectRecording={(id) => {
-              if (justDraggedRef.current) return;
-              selectedIdRef.current = id;
-              setSelectedId(id);
-              setActiveChunkId(null);
-            }}
-            onSelectChunk={(recordingId, chunk) => {
-              if (justDraggedRef.current) return;
-              selectedIdRef.current = recordingId;
-              setSelectedId(recordingId);
-              setActiveChunkId(chunk.id);
-              setActiveDetailTab('chunks');
-              setSelectionRequest({
-                recordingId,
-                start: chunk.startSeconds,
-                end: chunk.endSeconds,
-                key: Date.now(),
-              });
-            }}
-            onToggleExpand={(recId) =>
-              setExpandedIds((prev) => ({ ...prev, [recId]: !prev[recId] }))
-            }
-            onStartFolderDrag={handleStartFolderDrag}
-            onExportChunk={handleExportChunkFile}
-            onCopyChunkFile={handleCopyChunkFile}
-            onDeleteChunk={handleDeleteChunkFromTree}
-          />
-        </section>
-
-        {/* Área principal de detalhes */}
+        {/* Área principal ampla: Header + Waveform + Gaveta opcional de Recortes + Transcrição sempre visível */}
         <main className="flex-1 overflow-y-auto p-5 space-y-4">
           {details ? (
             <>
-              {/* Header limpo da gravação + ações de exportação e drag-out */}
               <div className="bg-[#111520] border border-white/[0.06] rounded-2xl p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -855,7 +912,7 @@ export default function App() {
                           .call('start_file_drag', { path: details.recording.filePath })
                           .catch(() => {});
                       }}
-                      title="Segure e arraste o arquivo direto para o Explorer, Desktop, Teams, etc."
+                      title="Segure e arraste o arquivo direto para o Explorer, Desktop, Teams..."
                       className="p-1.5 rounded-lg bg-[#0B0D12] border border-white/[0.06] text-slate-400 hover:text-indigo-300 cursor-grab active:cursor-grabbing shrink-0"
                     >
                       <GripVertical className="w-4 h-4" />
@@ -972,6 +1029,9 @@ export default function App() {
                 mediaBaseUrl={status.mediaBaseUrl}
                 recording={details.recording}
                 markers={details.markers}
+                chunks={details.chunks}
+                previewIntervals={previewIntervals}
+                previewSensitivity={previewSensitivity}
                 canUndo={details.canUndo}
                 seekRequestSec={seekSec}
                 selectionRequest={selectionRequest}
@@ -982,77 +1042,104 @@ export default function App() {
                 }}
                 onChunksChanged={() => {
                   refreshList(details.recording.id);
-                  setActiveDetailTab('chunks');
+                  setChunksDrawerOpen(true);
                 }}
+                onPreviewAutoChunks={handlePreviewAutoChunks}
+                onConfirmPreview={handleConfirmPreview}
+                onCancelPreview={() => setPreviewIntervals([])}
+                onMarkersChanged={() => loadDetails(details.recording.id)}
               />
 
-              {/* Painel unificado em abas: Transcrição | Chunks */}
-              <div className="bg-[#111520] border border-white/[0.06] rounded-2xl p-4 space-y-4">
-                <div className="flex items-center gap-2 border-b border-white/[0.06] pb-3">
+              {/* Gaveta recolhível de Recortes salvos (oculta se 0 recortes, recolhida por padrão) */}
+              {details.chunks.length > 0 && (
+                <div className="bg-[#111520] border border-white/[0.06] rounded-2xl overflow-hidden">
                   <button
-                    onClick={() => setActiveDetailTab('transcript')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-                      activeDetailTab === 'transcript'
-                        ? 'bg-indigo-600 text-white'
-                        : 'text-slate-400 hover:text-slate-200 bg-[#0B0D12]'
-                    }`}
+                    onClick={() => setChunksDrawerOpen((v) => !v)}
+                    className="w-full px-4 py-3 flex items-center justify-between text-xs font-medium text-slate-200 hover:bg-white/[0.02] cursor-pointer"
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Transcrição</span>
+                    <span className="flex items-center gap-2">
+                      <Scissors className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>Recortes salvos ({details.chunks.length})</span>
+                    </span>
+                    {chunksDrawerOpen ? (
+                      <ChevronDown className="w-4 h-4 text-slate-400" />
+                    ) : (
+                      <ChevronRight className="w-4 h-4 text-slate-400" />
+                    )}
                   </button>
-                  <button
-                    onClick={() => setActiveDetailTab('chunks')}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition cursor-pointer ${
-                      activeDetailTab === 'chunks'
-                        ? 'bg-indigo-600 text-white'
-                        : 'text-slate-400 hover:text-slate-200 bg-[#0B0D12]'
-                    }`}
-                  >
-                    <Scissors className="w-3.5 h-3.5" />
-                    <span>Chunks ({details.chunks.length})</span>
-                  </button>
+
+                  {chunksDrawerOpen && (
+                    <div className="px-4 pb-4 border-t border-white/[0.06] pt-3">
+                      <ChunksPanel
+                        mediaBaseUrl={status.mediaBaseUrl}
+                        totalDuration={details.recording.durationSeconds}
+                        chunks={details.chunks}
+                        progressMap={transcriptionProgress}
+                        onChanged={() => {
+                          refreshList(details.recording.id);
+                        }}
+                        onTranscribeChunk={(chunkId) => {
+                          bridge.call('transcribe_recording', {
+                            recordingId: details.recording.id,
+                            chunkId,
+                            modelId: init.settings.robustModelId,
+                          });
+                        }}
+                        onCancelChunkTranscription={(chunkId) => {
+                          bridge.call('cancel_transcription', {
+                            recordingId: details.recording.id,
+                            chunkId,
+                          });
+                        }}
+                        onSelectChunkRange={(chunk) => {
+                          setSelectionRequest({
+                            recordingId: details.recording.id,
+                            start: chunk.startSeconds,
+                            end: chunk.endSeconds,
+                            key: Date.now(),
+                          });
+                        }}
+                        onNotify={(msg) => showToast(msg)}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Transcrição sempre visível no espaço principal */}
+              <div className="bg-[#111520] border border-white/[0.06] rounded-2xl p-4 space-y-3">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-300 border-b border-white/[0.06] pb-2.5">
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                  <span>Transcrição Local</span>
                 </div>
 
-                {activeDetailTab === 'transcript' ? (
-                  <TranscriptPanel
-                    recording={details.recording}
-                    transcript={details.transcript}
-                    models={init.models}
-                    defaultRobustModelId={init.settings.robustModelId}
-                    separateSpeakersDefault={init.settings.separateSpeakersDefault}
-                    diarizationInstalled={init.diarization.isInstalled}
-                    progressInfo={transcriptionProgress[details.recording.id]}
-                    onSeek={(s) => setSeekSec(s)}
-                    onOpenSettings={() => setSettingsOpen(true)}
-                    onTranscriptUpdated={() => loadDetails(details.recording.id)}
-                  />
-                ) : (
-                  <ChunksPanel
-                    mediaBaseUrl={status.mediaBaseUrl}
-                    totalDuration={details.recording.durationSeconds}
-                    chunks={details.chunks}
-                    onChanged={() => {
-                      refreshList(details.recording.id);
-                    }}
-                    onTranscribeChunk={(chunkId) => {
-                      bridge.call('transcribe_recording', {
-                        recordingId: details.recording.id,
-                        chunkId,
-                        modelId: init.settings.robustModelId,
-                      });
-                      showToast('Chunk enviado para transcrição local.');
-                    }}
-                    onNotify={(msg) => showToast(msg)}
-                  />
-                )}
+                <TranscriptPanel
+                  recording={details.recording}
+                  transcript={details.transcript}
+                  models={init.models}
+                  defaultRobustModelId={init.settings.robustModelId}
+                  separateSpeakersDefault={init.settings.separateSpeakersDefault}
+                  diarizationInstalled={init.diarization.isInstalled}
+                  progressInfo={transcriptionProgress[`rec:${details.recording.id}`]}
+                  onCancel={() =>
+                    bridge.call('cancel_transcription', {
+                      recordingId: details.recording.id,
+                    })
+                  }
+                  onSeek={(s) => setSeekSec(s)}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                  onTranscriptUpdated={() => loadDetails(details.recording.id)}
+                />
               </div>
             </>
           ) : (
             <div className="h-full flex flex-col items-center justify-center text-slate-500 space-y-2">
               <Monitor className="w-10 h-10 text-slate-700" />
-              <p className="text-sm">Selecione uma gravação ou clique nas bolinhas acima para gravar.</p>
+              <p className="text-sm">
+                Selecione uma gravação ou clique nas bolinhas acima para gravar.
+              </p>
               <p className="text-xs text-slate-600">
-                Os modelos Whisper pesados só carregam na RAM quando você quiser usá-los.
+                Os modelos pesados só carregam na memória quando você quiser usar.
               </p>
             </div>
           )}
@@ -1103,6 +1190,7 @@ export default function App() {
         hardware={init.hardware}
         whisperEngine={whisperEngine}
         devices={init.devices}
+        monitors={init.monitors || []}
         models={init.models}
         diarization={init.diarization}
         downloadProgress={downloadProgress}
@@ -1111,6 +1199,8 @@ export default function App() {
         onModelsUpdated={(models) =>
           setInit((prev) => (prev ? { ...prev, models } : prev))
         }
+        onSelectRootDir={handleSelectRootDir}
+        onResetRootDir={handleResetRootDir}
       />
     </div>
   );

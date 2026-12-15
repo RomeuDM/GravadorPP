@@ -10,44 +10,70 @@ import {
   Volume2,
   Monitor,
   Sparkles,
+  SlidersHorizontal,
+  RefreshCw,
 } from 'lucide-react';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { InitState, RecordingStatus } from './types';
+import {
+  AppSettings,
+  AudioDeviceItem,
+  InitState,
+  MonitorInfo,
+  RecordingStatus,
+} from './types';
 import { bridge, formatDuration } from './bridge';
 
 export function PillApp() {
   const [status, setStatus] = useState<RecordingStatus | null>(null);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [devices, setDevices] = useState<AudioDeviceItem[]>([]);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [level, setLevel] = useState(0);
-  const [expanded, setExpanded] = useState(false);
+  const [hasCaption, setHasCaption] = useState(false);
+  const [optionsOpen, setOptionsOpen] = useState(false);
 
   useEffect(() => {
     bridge.call<InitState>('get_init_state').then((data) => {
       setStatus(data.status);
+      setSettings(data.settings);
+      setDevices(data.devices || []);
+      setMonitors(data.monitors || []);
     });
 
     const u1 = bridge.on('status_update', (st: RecordingStatus) => {
       setStatus(st);
-      const wantExp =
+      const wantCap =
         (st.state === 'recording' || st.state === 'paused') &&
         st.realtimeTranscriptionActive &&
         Boolean(st.lastRealtimeText?.trim());
-      setExpanded((prev) => {
-        if (prev !== wantExp) {
-          bridge.call('resize_pill', { expanded: wantExp }).catch(() => {});
-        }
-        return wantExp;
-      });
+      setHasCaption(wantCap);
     });
 
     const u2 = bridge.on('audio_level', (d: { level: number }) => {
       setLevel(Math.min(1, d.level * 2.5));
     });
 
+    const u3 = bridge.on('settings_updated', (s: AppSettings) => {
+      setSettings(s);
+    });
+
     return () => {
       u1();
       u2();
+      u3();
     };
   }, []);
+
+  useEffect(() => {
+    const height = optionsOpen
+      ? hasCaption
+        ? 294
+        : 260
+      : hasCaption
+        ? 88
+        : 54;
+    bridge.call('resize_pill', { width: 492, height }).catch(() => {});
+  }, [optionsOpen, hasCaption]);
 
   if (!status) return null;
 
@@ -59,8 +85,11 @@ export function PillApp() {
     isRec ? Math.max(20, Math.min(100, Math.round(level * w * 100 + (idx % 2) * 8))) : 18
   );
 
+  const micDevices = devices.filter((d) => d.flow === 'capture');
+  const renderDevices = devices.filter((d) => d.flow === 'render');
+
   function startDrag(e: React.MouseEvent) {
-    if ((e.target as HTMLElement).closest('button')) return;
+    if ((e.target as HTMLElement).closest('button, select, input')) return;
     getCurrentWindow().startDragging().catch(() => {});
   }
 
@@ -82,18 +111,37 @@ export function PillApp() {
     else await bridge.call('start_recording');
   }
 
+  async function saveSettingsPatch(patch: Partial<AppSettings>) {
+    if (!settings) return;
+    const updated = { ...settings, ...patch };
+    setSettings(updated);
+    await bridge.call('update_settings', { settings: updated });
+  }
+
+  async function refreshDevicesAndMonitors() {
+    const [devs, mons] = await Promise.all([
+      bridge.call<AudioDeviceItem[]>('list_devices').catch(() => devices),
+      bridge.call<MonitorInfo[]>('list_monitors').catch(() => monitors),
+    ]);
+    setDevices(devs);
+    setMonitors(mons);
+  }
+
+  const activeMonitor =
+    monitors.find((m) => m.index === (settings?.selectedMonitorIndex ?? 0)) || monitors[0];
+
   return (
     <div
       onMouseDown={startDrag}
       onDoubleClick={(e) => {
-        if (!(e.target as HTMLElement).closest('button')) {
+        if (!(e.target as HTMLElement).closest('button, select, input')) {
           bridge.call('open_studio');
         }
       }}
       className="w-full h-full flex flex-col justify-start p-0.5 select-none cursor-grab active:cursor-grabbing"
     >
       <div
-        className={`w-full rounded-[26px] bg-[#111520]/95 backdrop-blur-md border shadow-xl transition-colors px-2.5 py-2 flex flex-col gap-1.5 ${
+        className={`w-full rounded-[24px] bg-[#111520]/95 backdrop-blur-md border shadow-xl transition-colors px-2.5 py-2 flex flex-col gap-1.5 ${
           isRec ? 'border-rose-500/60' : 'border-slate-700/80'
         }`}
       >
@@ -158,7 +206,9 @@ export function PillApp() {
             <button
               disabled={isActive}
               onClick={() => toggleSource('screen')}
-              title={`Tela (${status.captureScreen ? 'ON' : 'OFF'})`}
+              title={`Tela: ${activeMonitor ? activeMonitor.name : 'Principal'} (${
+                status.captureScreen ? 'ON' : 'OFF'
+              })`}
               className={`w-6 h-6 rounded-full flex items-center justify-center transition cursor-pointer disabled:opacity-45 ${
                 status.captureScreen
                   ? 'bg-amber-500/25 text-amber-300 border border-amber-500/50'
@@ -210,10 +260,25 @@ export function PillApp() {
             <button
               disabled={!isActive}
               onClick={() => bridge.call('add_marker')}
-              title="Marcar Chunk (Ctrl+Shift+M)"
+              title="Marcar momento no áudio (Ctrl+Shift+M)"
               className="w-7 h-7 rounded-full bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-amber-300 flex items-center justify-center transition cursor-pointer"
             >
               <Flag className="w-3 h-3" />
+            </button>
+
+            <button
+              onClick={() => {
+                if (!optionsOpen) refreshDevicesAndMonitors();
+                setOptionsOpen((v) => !v);
+              }}
+              title="Opções rápidas: Microfone, Sistema, Ganho e Tela"
+              className={`w-7 h-7 rounded-full flex items-center justify-center transition cursor-pointer ${
+                optionsOpen
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
             </button>
 
             <button
@@ -234,8 +299,110 @@ export function PillApp() {
           </div>
         </div>
 
+        {/* Painel rápido de Microfone, Ganho, Monitor e Sistema */}
+        {optionsOpen && settings && (
+          <div className="border-t border-slate-800/90 pt-2 px-1 space-y-2 text-[11px] text-slate-300">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                <SlidersHorizontal className="w-3 h-3 text-indigo-400" />
+                <span>Ajustes Rápidos</span>
+              </span>
+              <button
+                onClick={refreshDevicesAndMonitors}
+                title="Atualizar lista de microfones e monitores"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] cursor-pointer"
+              >
+                <RefreshCw className="w-2.5 h-2.5" />
+                <span>Atualizar</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-0.5">
+                <span className="text-[10px] text-slate-400 flex items-center gap-1">
+                  <Mic className="w-2.5 h-2.5 text-emerald-400" /> Microfone
+                </span>
+                <select
+                  disabled={isActive}
+                  value={settings.micDeviceId || ''}
+                  onChange={(e) => saveSettingsPatch({ micDeviceId: e.target.value || null })}
+                  className="w-full bg-[#0B0D12] border border-white/[0.08] rounded-lg px-2 py-1 text-[11px] text-slate-200 disabled:opacity-50"
+                >
+                  <option value="">Padrão do Windows</option>
+                  {micDevices.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-0.5">
+                <span className="text-[10px] text-slate-400 flex items-center gap-1">
+                  <Monitor className="w-2.5 h-2.5 text-amber-400" /> Tela / Monitor
+                </span>
+                <select
+                  disabled={isActive}
+                  value={settings.selectedMonitorIndex ?? 0}
+                  onChange={(e) =>
+                    saveSettingsPatch({ selectedMonitorIndex: Number(e.target.value) })
+                  }
+                  className="w-full bg-[#0B0D12] border border-white/[0.08] rounded-lg px-2 py-1 text-[11px] text-slate-200 disabled:opacity-50"
+                >
+                  {monitors.length > 0 ? (
+                    monitors.map((m) => (
+                      <option key={m.index} value={m.index}>
+                        {m.name}
+                      </option>
+                    ))
+                  ) : (
+                    <option value={0}>Tela Principal</option>
+                  )}
+                </select>
+              </label>
+
+              <label className="space-y-0.5">
+                <span className="text-[10px] text-slate-400 flex items-center gap-1">
+                  <Volume2 className="w-2.5 h-2.5 text-indigo-400" /> Áudio do Sistema
+                </span>
+                <select
+                  disabled={isActive}
+                  value={settings.loopbackDeviceId || ''}
+                  onChange={(e) => saveSettingsPatch({ loopbackDeviceId: e.target.value || null })}
+                  className="w-full bg-[#0B0D12] border border-white/[0.08] rounded-lg px-2 py-1 text-[11px] text-slate-200 disabled:opacity-50"
+                >
+                  <option value="">Padrão do Windows</option>
+                  {renderDevices.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="space-y-0.5">
+                <div className="flex items-center justify-between text-[10px] text-slate-400">
+                  <span>Ganho Mic</span>
+                  <span className="font-mono text-emerald-300">
+                    {(settings.micGain ?? 1).toFixed(1)}x
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={3.0}
+                  step={0.1}
+                  value={settings.micGain ?? 1.0}
+                  onChange={(e) => saveSettingsPatch({ micGain: Number(e.target.value) })}
+                  className="w-full accent-emerald-500 cursor-pointer"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Legenda ao vivo */}
-        {expanded && status.lastRealtimeText && (
+        {hasCaption && status.lastRealtimeText && (
           <div className="border-t border-slate-800 pt-1 text-[11px] text-slate-200 truncate px-1">
             {status.lastRealtimeSpeaker && (
               <span className="text-indigo-300 font-semibold mr-1">

@@ -1,5 +1,9 @@
+pub mod asr_registry;
+pub mod asr_utils;
 pub mod audio_editor;
+pub mod audio_preprocess;
 pub mod audio_recorder;
+pub mod cohere_engine;
 pub mod database;
 pub mod diarization;
 pub mod hardware;
@@ -9,14 +13,17 @@ pub mod models;
 pub mod paths;
 pub mod screen_recorder;
 pub mod self_test;
-pub mod whisper_engine;
+pub mod sherpa_asr;
+pub mod sherpa_capi;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -25,16 +32,18 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, State, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tokio::sync::mpsc;
 
+use asr_registry::{AsrManager, AsrRunOptions};
+use asr_utils::ProgressCallback;
 use audio_recorder::{AudioRecorder, RealtimeSpeechChunk};
 use database::{build_full_text_from_segments, DatabaseService};
 use models::{
-    AppSettings, ChunkItem, DiarizationStatus, FolderItem, HardwareProfile, InitStateResponse,
-    MarkerItem, RecordingDetailsResponse, RecordingItem, RecordingStatus, TranscriptRecord,
-    TranscriptSegment, WhisperEngineStatus, WhisperModelInfo,
+    AppSettings, AudioDeviceItem, ChunkItem, ChunkPreview, DiarizationStatus, FolderItem,
+    HardwareProfile, InitStateResponse, MarkerItem, MonitorInfo, RecordingDetailsResponse,
+    RecordingItem, RecordingStatus, TranscriptRecord, TranscriptSegment, WhisperEngineStatus,
+    WhisperModelInfo,
 };
 use paths::AppPaths;
 use screen_recorder::ScreenRecorder;
-use whisper_engine::WhisperEngine;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -76,15 +85,17 @@ struct ActiveRecordingMeta {
 
 pub struct AppState {
     pub paths: AppPaths,
+    pub recordings_root: Arc<RwLock<PathBuf>>,
     pub hw: HardwareProfile,
     pub db: Arc<DatabaseService>,
-    pub whisper: Arc<WhisperEngine>,
+    pub asr: Arc<AsrManager>,
     audio: Mutex<AudioRecorder>,
     screen: Mutex<ScreenRecorder>,
     media_base_url: String,
     rec_meta: Mutex<ActiveRecordingMeta>,
     offline_tx: mpsc::UnboundedSender<OfflineJob>,
     realtime_tx: mpsc::Sender<RealtimeSpeechChunk>,
+    cancel_tokens: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pill_visible: Mutex<bool>,
     studio_visible: Mutex<bool>,
 }
@@ -144,28 +155,180 @@ fn current_process_ram_mb() -> u64 {
     sys.process(pid).map(|p| p.memory() / (1024 * 1024)).unwrap_or(0)
 }
 
+fn current_recordings_root(state: &AppState) -> PathBuf {
+    state.recordings_root.read().clone()
+}
+
 fn active_recording_id(state: &AppState) -> Option<String> {
     state.rec_meta.lock().recording_id.clone()
 }
 
-#[tauri::command]
-fn get_init_state(state: State<Arc<AppState>>) -> Result<InitStateResponse, String> {
+fn sanitize_fs_name(name: &str) -> String {
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
+        .collect();
+    if clean.is_empty() {
+        "Pasta".to_string()
+    } else {
+        clean
+    }
+}
+
+fn resolve_folder_dir(state: &AppState, folder_id: &str) -> PathBuf {
+    let root = current_recordings_root(state);
+    if folder_id == "folder-geral" || folder_id == "all" || folder_id.trim().is_empty() {
+        return root;
+    }
+    if let Ok(Some(folder)) = state.db.get_folder(folder_id) {
+        let sub = root.join(sanitize_fs_name(&folder.name));
+        let _ = std::fs::create_dir_all(&sub);
+        return sub;
+    }
+    root
+}
+
+fn move_file_across_dirs(src: &Path, dest_dir: &Path) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(dest_dir)?;
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("gravacao");
+    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut dest = if ext.is_empty() {
+        dest_dir.join(stem)
+    } else {
+        dest_dir.join(format!("{stem}.{ext}"))
+    };
+
+    if src == dest {
+        return Ok(dest);
+    }
+
+    let mut idx = 1usize;
+    while dest.exists() {
+        dest = if ext.is_empty() {
+            dest_dir.join(format!("{stem}_{idx}"))
+        } else {
+            dest_dir.join(format!("{stem}_{idx}.{ext}"))
+        };
+        idx += 1;
+    }
+
+    if std::fs::rename(src, &dest).is_err() {
+        std::fs::copy(src, &dest)?;
+        let _ = std::fs::remove_file(src);
+    }
+    Ok(dest)
+}
+
+fn combined_engine_status(state: &AppState) -> WhisperEngineStatus {
+    state.asr.get_status()
+}
+
+fn enumerate_monitors(app: &AppHandle) -> Vec<MonitorInfo> {
+    let win_opt = app
+        .get_webview_window("main")
+        .or_else(|| app.get_webview_window("pill"));
+    let Some(win) = win_opt else {
+        return Vec::new();
+    };
+    let primary = win.primary_monitor().ok().flatten();
+    let primary_pos = primary
+        .as_ref()
+        .map(|p| (p.position().x, p.position().y, p.size().width, p.size().height));
+
+    let Ok(raw) = win.available_monitors() else {
+        return Vec::new();
+    };
+
+    let mut list: Vec<MonitorInfo> = raw
+        .into_iter()
+        .enumerate()
+        .map(|(raw_idx, m)| {
+            let pos = m.position();
+            let size = m.size();
+            let is_primary = primary_pos == Some((pos.x, pos.y, size.width, size.height));
+            let base_name = m
+                .name()
+                .map(|s| s.trim_start_matches("\\\\.\\").to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Monitor {}", raw_idx + 1));
+            MonitorInfo {
+                index: raw_idx,
+                name: base_name,
+                width: size.width,
+                height: size.height,
+                x: pos.x,
+                y: pos.y,
+                scale_factor: m.scale_factor(),
+                is_primary,
+            }
+        })
+        .collect();
+
+    list.sort_by_key(|m| if m.is_primary { 0 } else { 1 });
+    for (idx, m) in list.iter_mut().enumerate() {
+        m.index = idx;
+        m.name = format!(
+            "Tela {} • {}×{}{}",
+            idx + 1,
+            m.width,
+            m.height,
+            if m.is_primary { " (Principal)" } else { "" }
+        );
+    }
+    list
+}
+
+fn job_key(recording_id: &str, chunk_id: Option<&str>) -> String {
+    match chunk_id {
+        Some(cid) => format!("chunk:{cid}"),
+        None => format!("rec:{recording_id}"),
+    }
+}
+
+fn build_init_state_sync(app: &AppHandle, state: &AppState) -> Result<InitStateResponse, String> {
+    let root = current_recordings_root(state);
     let _ = state
         .db
-        .prune_missing_files(active_recording_id(&state).as_deref());
-    let folders = state.db.list_folders().map_err(|e| e.to_string())?;
-    let recordings = state.db.search_recordings(None, None).map_err(|e| e.to_string())?;
+        .sync_storage_folder(&state.hw, &root, active_recording_id(state).as_deref());
+    let folders = state
+        .db
+        .list_folders_for_root(Some(&root))
+        .map_err(|e| e.to_string())?;
+    let recordings = state
+        .db
+        .search_recordings_for_root(None, None, Some(&root))
+        .map_err(|e| e.to_string())?;
     Ok(InitStateResponse {
         status: state.build_status(),
-        whisper_engine: state.whisper.get_status(),
+        whisper_engine: combined_engine_status(state),
         hardware: state.hw.clone(),
         settings: state.db.get_settings(),
         devices: AudioRecorder::list_devices(),
+        monitors: enumerate_monitors(app),
         folders,
         models: model_manager::catalog_models(&state.paths),
         diarization: diarization::get_diarization_status(&state.paths),
         recordings,
     })
+}
+
+#[tauri::command]
+fn get_init_state(app: AppHandle, state: State<Arc<AppState>>) -> Result<InitStateResponse, String> {
+    build_init_state_sync(&app, &state)
+}
+
+#[tauri::command]
+fn list_monitors(app: AppHandle) -> Vec<MonitorInfo> {
+    enumerate_monitors(&app)
+}
+
+#[tauri::command]
+fn list_devices() -> Vec<AudioDeviceItem> {
+    AudioRecorder::list_devices()
 }
 
 fn derive_mode(mic: bool, sys: bool, screen: bool) -> String {
@@ -246,21 +409,25 @@ fn start_recording_impl(
     );
     let created_at = chrono::Utc::now().timestamp_millis();
 
+    let target_dir = resolve_folder_dir(state, &folder_id);
+    let _ = std::fs::create_dir_all(&target_dir);
+    let _ = std::fs::create_dir_all(&state.paths.tracks_dir);
+
     let (file_path, audio_path, raw_video_path) = if cap_scr {
         (
-            state.paths.recordings_dir.join(format!("{rec_id}.mp4")),
-            state.paths.recordings_dir.join(format!("{rec_id}_audio.wav")),
+            target_dir.join(format!("{rec_id}.mp4")),
+            state.paths.tracks_dir.join(format!("{rec_id}_audio.wav")),
             state.paths.temp_dir.join(format!("{rec_id}_raw.mp4")),
         )
     } else {
-        let wav = state.paths.recordings_dir.join(format!("{rec_id}.wav"));
+        let wav = target_dir.join(format!("{rec_id}.wav"));
         (wav.clone(), wav, PathBuf::new())
     };
 
     let (mic_track_path, sys_track_path) = if cap_mic && cap_sys {
         (
-            Some(state.paths.recordings_dir.join(format!("{rec_id}_mic.wav"))),
-            Some(state.paths.recordings_dir.join(format!("{rec_id}_sys.wav"))),
+            Some(state.paths.tracks_dir.join(format!("{rec_id}_mic.wav"))),
+            Some(state.paths.tracks_dir.join(format!("{rec_id}_sys.wav"))),
         )
     } else {
         (None, None)
@@ -274,10 +441,15 @@ fn start_recording_impl(
     }
 
     if cap_scr {
+        let monitors = enumerate_monitors(app);
+        let mon = monitors
+            .iter()
+            .find(|m| m.index == settings.selected_monitor_index)
+            .or_else(|| monitors.first());
         state
             .screen
             .lock()
-            .start(raw_video_path.clone(), &settings)?;
+            .start(raw_video_path.clone(), &settings, mon)?;
     }
 
     if has_audio {
@@ -323,15 +495,28 @@ fn start_recording_impl(
         meta.realtime_segments.clear();
     }
 
-    // Pré-aquece o modelo de tempo real se estiver ativo
+    // Pré-aquece o modelo de tempo real escolhido (Nemotron 3.5) se estiver ativo
     if settings.realtime_transcription_enabled {
-        if let Some(m) = model_manager::resolve_model(&state.paths, &settings.realtime_model_id, Some("realtime")) {
-            let w = state.whisper.clone();
+        if let Some(m) =
+            model_manager::resolve_realtime_model(&state.paths, &settings.realtime_model_id)
+        {
+            let asr = state.asr.clone();
+            let paths_c = state.paths.clone();
             let app_w = app.clone();
-            let use_gpu = settings.whisper_use_gpu && state.hw.recommended_whisper_gpu;
+            let lang = settings.transcription_language.clone();
+            let opts = AsrRunOptions::from_settings(&settings);
+            let _ = app.emit(
+                "whisper_engine_status",
+                WhisperEngineStatus {
+                    state: "loading".into(),
+                    loaded_model_id: Some(m.id.clone()),
+                    using_gpu: false,
+                    message: format!("Carregando {}...", m.name),
+                },
+            );
             tauri::async_runtime::spawn(async move {
-                let _ = w.ensure_model_loaded(&m.id, Path::new(&m.local_path), use_gpu).await;
-                let _ = app_w.emit("whisper_engine_status", w.get_status());
+                let _ = asr.load_model(&paths_c, &m.id, &lang, &opts).await;
+                let _ = app_w.emit("whisper_engine_status", asr.get_status());
             });
         }
     }
@@ -532,14 +717,21 @@ fn add_marker_impl(
             return None;
         }
         let rec_id = meta.recording_id.clone()?;
-        let t = (state.audio.lock().elapsed_seconds() * 100.0).round() / 100.0;
+        let elapsed = if meta.has_audio {
+            state.audio.lock().elapsed_seconds()
+        } else {
+            meta.started_instant
+                .map(|inst| inst.elapsed().as_secs_f64())
+                .unwrap_or(0.0)
+        };
+        let t = (elapsed * 100.0).round() / 100.0;
         let mrk = MarkerItem {
             id: format!("tmp-{}", meta.markers.len() + 1),
             recording_id: rec_id,
             time_seconds: t,
             label: label
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("Chunk #{}", meta.markers.len() + 1)),
+                .unwrap_or_else(|| format!("Momento #{}", meta.markers.len() + 1)),
             created_at: chrono::Utc::now().timestamp_millis(),
         };
         meta.markers.push(mrk.clone());
@@ -550,8 +742,49 @@ fn add_marker_impl(
 }
 
 #[tauri::command]
-fn delete_marker(state: State<Arc<AppState>>, marker_id: String) -> Result<(), String> {
-    state.db.delete_marker(&marker_id).map_err(|e| e.to_string())
+fn add_marker_at(
+    app: AppHandle,
+    state: State<Arc<AppState>>,
+    recording_id: String,
+    time_seconds: f64,
+    label: Option<String>,
+) -> Result<MarkerItem, String> {
+    let existing_cnt = state
+        .db
+        .list_markers(&recording_id)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let final_label = label
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Momento #{}", existing_cnt + 1));
+    let marker = state
+        .db
+        .add_marker(&recording_id, time_seconds, &final_label)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("recordings_changed", ());
+    Ok(marker)
+}
+
+#[tauri::command]
+fn rename_marker(
+    app: AppHandle,
+    state: State<Arc<AppState>>,
+    marker_id: String,
+    label: String,
+) -> Result<(), String> {
+    state
+        .db
+        .rename_marker(&marker_id, &label)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("recordings_changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_marker(app: AppHandle, state: State<Arc<AppState>>, marker_id: String) -> Result<(), String> {
+    state.db.delete_marker(&marker_id).map_err(|e| e.to_string())?;
+    let _ = app.emit("recordings_changed", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -570,10 +803,21 @@ fn open_studio(app: AppHandle, state: State<Arc<AppState>>) {
 }
 
 #[tauri::command]
-fn resize_pill(app: AppHandle, expanded: bool) {
+fn resize_pill(
+    app: AppHandle,
+    expanded: Option<bool>,
+    width: Option<f64>,
+    height: Option<f64>,
+) {
     if let Some(w) = app.get_webview_window("pill") {
-        let h = if expanded { 84.0 } else { 54.0 };
-        let _ = w.set_size(Size::Logical(LogicalSize { width: 448.0, height: h }));
+        let target_w = width.unwrap_or(492.0).clamp(400.0, 720.0);
+        let target_h = height
+            .unwrap_or_else(|| if expanded.unwrap_or(false) { 88.0 } else { 54.0 })
+            .clamp(50.0, 420.0);
+        let _ = w.set_size(Size::Logical(LogicalSize {
+            width: target_w,
+            height: target_h,
+        }));
     }
 }
 
@@ -601,8 +845,8 @@ fn set_capture_toggles(
 
 #[tauri::command]
 fn unload_whisper(app: AppHandle, state: State<Arc<AppState>>) -> WhisperEngineStatus {
-    state.whisper.stop();
-    let st = state.whisper.get_status();
+    state.asr.unload_all();
+    let st = combined_engine_status(&state);
     let _ = app.emit("whisper_engine_status", &st);
     st
 }
@@ -673,21 +917,72 @@ fn list_recordings(
     query: Option<String>,
     folder_id: Option<String>,
 ) -> Result<Vec<RecordingItem>, String> {
+    let root = current_recordings_root(&state);
     let _ = state
         .db
-        .prune_missing_files(active_recording_id(&state).as_deref());
+        .sync_storage_folder(&state.hw, &root, active_recording_id(&state).as_deref());
     state
         .db
-        .search_recordings(query.as_deref(), folder_id.as_deref())
+        .search_recordings_for_root(query.as_deref(), folder_id.as_deref(), Some(&root))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn list_folders(state: State<Arc<AppState>>) -> Result<Vec<FolderItem>, String> {
+    let root = current_recordings_root(&state);
     let _ = state
         .db
-        .prune_missing_files(active_recording_id(&state).as_deref());
-    state.db.list_folders().map_err(|e| e.to_string())
+        .sync_storage_folder(&state.hw, &root, active_recording_id(&state).as_deref());
+    state
+        .db
+        .list_folders_for_root(Some(&root))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn select_recordings_root_dir(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<InitStateResponse>, String> {
+    let current = current_recordings_root(&state);
+    let picked = tokio::task::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_directory(&current)
+            .pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let Some(dir) = picked else {
+        return Ok(None);
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+    let mut settings = state.db.get_settings();
+    settings.recordings_root_dir = Some(dir.to_string_lossy().to_string());
+    state.db.save_settings(&settings).map_err(|e| e.to_string())?;
+    *state.recordings_root.write() = dir;
+
+    let init = build_init_state_sync(&app, &state)?;
+    let _ = app.emit("settings_updated", &settings);
+    let _ = app.emit("recordings_changed", ());
+    Ok(Some(init))
+}
+
+#[tauri::command]
+fn reset_recordings_root_dir(
+    app: AppHandle,
+    state: State<Arc<AppState>>,
+) -> Result<InitStateResponse, String> {
+    let mut settings = state.db.get_settings();
+    settings.recordings_root_dir = None;
+    state.db.save_settings(&settings).map_err(|e| e.to_string())?;
+    *state.recordings_root.write() = state.paths.recordings_dir.clone();
+
+    let init = build_init_state_sync(&app, &state)?;
+    let _ = app.emit("settings_updated", &settings);
+    let _ = app.emit("recordings_changed", ());
+    Ok(init)
 }
 
 #[tauri::command]
@@ -743,8 +1038,20 @@ fn update_recording(
         }
     }
     if let Some(f) = folder_id {
-        if !f.trim().is_empty() {
-            rec.folder_id = f;
+        let trimmed = f.trim().to_string();
+        if !trimmed.is_empty() && trimmed != rec.folder_id {
+            let target_dir = resolve_folder_dir(&state, &trimmed);
+            let old_path = PathBuf::from(&rec.file_path);
+            if old_path.exists() {
+                let moved = move_file_across_dirs(&old_path, &target_dir).map_err(|e| e.to_string())?;
+                rec.file_path = moved.to_string_lossy().to_string();
+                rec.relative_media_url = state.paths.to_relative_media_url(&moved);
+            }
+            rec.folder_id = trimmed;
+            state
+                .db
+                .update_recording_location(&rec.id, &rec.folder_id, &rec.file_path)
+                .map_err(|e| e.to_string())?;
         }
     }
     if let Some(n) = notes {
@@ -783,16 +1090,58 @@ fn create_folder(
     name: String,
     color: Option<String>,
 ) -> Result<FolderItem, String> {
+    let clean = sanitize_fs_name(&name);
+    let root = current_recordings_root(&state);
+    let dir_path = root.join(&clean);
+    std::fs::create_dir_all(&dir_path).map_err(|e| e.to_string())?;
+
+    if let Ok(existing) = state.db.list_folders_for_root(Some(&root)) {
+        if let Some(f) = existing
+            .into_iter()
+            .find(|f| f.name.eq_ignore_ascii_case(&clean))
+        {
+            return Ok(f);
+        }
+    }
     state
         .db
-        .create_folder(&name, color.as_deref().unwrap_or("#6366f1"))
+        .create_folder(&clean, color.as_deref().unwrap_or("#6366f1"))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn delete_folder(state: State<Arc<AppState>>, folder_id: String) -> Result<Vec<FolderItem>, String> {
+    let root = current_recordings_root(&state);
+    if folder_id != "folder-geral" {
+        if let Ok(Some(folder)) = state.db.get_folder(&folder_id) {
+            if let Ok(recs) = state
+                .db
+                .search_recordings_for_root(None, Some(&folder_id), Some(&root))
+            {
+                for r in recs {
+                    let p = PathBuf::from(&r.file_path);
+                    if p.exists() {
+                        if let Ok(moved) = move_file_across_dirs(&p, &root) {
+                            let _ = state.db.update_recording_location(
+                                &r.id,
+                                "folder-geral",
+                                &moved.to_string_lossy(),
+                            );
+                        }
+                    }
+                }
+            }
+            let sub = root.join(sanitize_fs_name(&folder.name));
+            if sub.exists() {
+                let _ = std::fs::remove_dir(&sub);
+            }
+        }
+    }
     state.db.delete_folder(&folder_id).map_err(|e| e.to_string())?;
-    state.db.list_folders().map_err(|e| e.to_string())
+    state
+        .db
+        .list_folders_for_root(Some(&root))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -883,12 +1232,89 @@ async fn cut_chunk(
 }
 
 #[tauri::command]
-async fn auto_chunk_silence(
+async fn preview_auto_chunks(
+    state: State<'_, Arc<AppState>>,
+    recording_id: String,
+    min_silence_seconds: Option<f64>,
+    min_chunk_seconds: Option<f64>,
+) -> Result<Vec<ChunkPreview>, String> {
+    let rec = state
+        .db
+        .get_recording(&recording_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Gravação não encontrada.".to_string())?;
+
+    let src = rec
+        .audio_path
+        .filter(|p| Path::new(p).exists())
+        .unwrap_or(rec.file_path);
+
+    let min_sil = min_silence_seconds.unwrap_or(2.5);
+    let min_chk = min_chunk_seconds.unwrap_or(8.0);
+    let hw = state.hw.clone();
+    let tmp_dir = state.paths.temp_dir.clone();
+
+    let intervals = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(f64, f64)>> {
+        let src_p = Path::new(&src);
+        let ext = src_p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "wav" {
+            return audio_editor::detect_speech_chunks_by_silence(src_p, 0.0, min_sil, min_chk);
+        }
+        if !hw.has_ffmpeg {
+            anyhow::bail!("FFmpeg necessário para analisar este formato.");
+        }
+        let tmp_wav = tmp_dir.join(format!("chk_prev_{}.wav", uuid::Uuid::new_v4().simple()));
+        let mut cmd = Command::new(&hw.ffmpeg_path);
+        cmd.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            &src,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            &tmp_wav.to_string_lossy(),
+        ]);
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+        let res = if ok && tmp_wav.exists() {
+            audio_editor::detect_speech_chunks_by_silence(&tmp_wav, 0.0, min_sil, min_chk)
+        } else {
+            Ok(Vec::new())
+        };
+        let _ = std::fs::remove_file(&tmp_wav);
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    Ok(intervals
+        .into_iter()
+        .map(|(start_seconds, end_seconds)| ChunkPreview {
+            start_seconds,
+            end_seconds,
+        })
+        .collect())
+}
+
+#[tauri::command]
+async fn apply_auto_chunks(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     recording_id: String,
-    threshold_db: Option<f64>,
-    min_silence_seconds: Option<f64>,
+    intervals: Vec<ChunkPreview>,
 ) -> Result<Vec<ChunkItem>, String> {
     let rec = state
         .db
@@ -901,24 +1327,18 @@ async fn auto_chunk_silence(
         .filter(|p| Path::new(p).exists())
         .unwrap_or(rec.file_path);
 
-    let thr = threshold_db.unwrap_or(-38.0);
-    let min_sil = min_silence_seconds.unwrap_or(1.0);
-    let src_clone = src.clone();
-
-    let intervals = tokio::task::spawn_blocking(move || {
-        audio_editor::detect_speech_chunks_by_silence(Path::new(&src_clone), thr, min_sil, 2.0)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
-
     let mut created = Vec::new();
-    for (idx, (s, e)) in intervals.into_iter().enumerate() {
+    for (idx, iv) in intervals.into_iter().take(40).enumerate() {
+        if iv.end_seconds <= iv.start_seconds + 0.3 {
+            continue;
+        }
         let chunk_id = format!("chk-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let out_path = state.paths.chunks_dir.join(format!("{chunk_id}.wav"));
         let hw = state.hw.clone();
         let src_i = src.clone();
         let out_c = out_path.clone();
+        let s = iv.start_seconds;
+        let e = iv.end_seconds;
 
         let size = tokio::task::spawn_blocking(move || {
             audio_editor::cut_segment(&hw, Path::new(&src_i), &out_c, s, e, "wav")
@@ -930,7 +1350,7 @@ async fn auto_chunk_silence(
         let chunk = ChunkItem {
             id: chunk_id,
             recording_id: recording_id.clone(),
-            title: format!("Auto-Chunk #{}", idx + 1),
+            title: format!("Recorte #{}", idx + 1),
             start_seconds: s,
             end_seconds: e,
             file_path: out_path.to_string_lossy().to_string(),
@@ -947,6 +1367,25 @@ async fn auto_chunk_silence(
 
     let _ = app.emit("recordings_changed", ());
     Ok(created)
+}
+
+#[tauri::command]
+async fn auto_chunk_silence(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    recording_id: String,
+    threshold_db: Option<f64>,
+    min_silence_seconds: Option<f64>,
+) -> Result<Vec<ChunkItem>, String> {
+    let previews = preview_auto_chunks(
+        state.clone(),
+        recording_id.clone(),
+        Some(min_silence_seconds.unwrap_or(2.5)),
+        Some(8.0),
+    )
+    .await?;
+    let _ = threshold_db;
+    apply_auto_chunks(app, state, recording_id, previews).await
 }
 
 #[tauri::command]
@@ -1042,23 +1481,18 @@ fn download_model(app: AppHandle, state: State<Arc<AppState>>, model_id: String)
     tauri::async_runtime::spawn(async move {
         let app_prog = app.clone();
         let mid = model.id.clone();
-        let res = model_manager::download_file_with_progress(
-            &model.download_url,
-            Path::new(&model.local_path),
-            model.expected_size_mb,
-            move |pct, dl, total| {
-                let _ = app_prog.emit(
-                    "download_progress",
-                    serde_json::json!({
-                        "modelId": mid,
-                        "percent": (pct * 10.0).round() / 10.0,
-                        "downloadedBytes": dl,
-                        "totalBytes": total,
-                        "done": false
-                    }),
-                );
-            },
-        )
+        let res = model_manager::download_model_by_id(&paths, &model, move |pct, dl, total| {
+            let _ = app_prog.emit(
+                "download_progress",
+                serde_json::json!({
+                    "modelId": mid,
+                    "percent": (pct * 10.0).round() / 10.0,
+                    "downloadedBytes": dl,
+                    "totalBytes": total,
+                    "done": false
+                }),
+            );
+        })
         .await;
 
         match res {
@@ -1089,11 +1523,22 @@ fn download_model(app: AppHandle, state: State<Arc<AppState>>, model_id: String)
 }
 
 #[tauri::command]
-fn delete_model(state: State<Arc<AppState>>, model_id: String) -> Vec<WhisperModelInfo> {
+fn delete_model(
+    app: AppHandle,
+    state: State<Arc<AppState>>,
+    model_id: String,
+) -> Vec<WhisperModelInfo> {
+    state.asr.unload_if_matches(&model_id);
     let models = model_manager::catalog_models(&state.paths);
     if let Some(m) = models.into_iter().find(|m| m.id == model_id) {
-        let _ = std::fs::remove_file(m.local_path);
+        let p = Path::new(&m.local_path);
+        if p.is_dir() {
+            let _ = std::fs::remove_dir_all(p);
+        } else {
+            let _ = std::fs::remove_file(p);
+        }
     }
+    let _ = app.emit("whisper_engine_status", combined_engine_status(&state));
     model_manager::catalog_models(&state.paths)
 }
 
@@ -1149,17 +1594,26 @@ async fn warmup_whisper(
     let settings = state.db.get_settings();
     let m = model_manager::resolve_model(&state.paths, &model_id, None)
         .ok_or_else(|| "Modelo não baixado ainda.".to_string())?;
-    let use_gpu = settings.whisper_use_gpu && state.hw.recommended_whisper_gpu;
+    let opts = AsrRunOptions::from_settings(&settings);
 
-    state
-        .whisper
-        .ensure_model_loaded(&m.id, Path::new(&m.local_path), use_gpu)
-        .await
-        .map_err(|e| e.to_string())?;
+    let _ = app.emit(
+        "whisper_engine_status",
+        WhisperEngineStatus {
+            state: "loading".into(),
+            loaded_model_id: Some(m.id.clone()),
+            using_gpu: false,
+            message: format!("Carregando {} na RAM...", m.name),
+        },
+    );
 
-    let st = state.whisper.get_status();
+    let res = state
+        .asr
+        .load_model(&state.paths, &m.id, &settings.transcription_language, &opts)
+        .await;
+
+    let st = combined_engine_status(&state);
     let _ = app.emit("whisper_engine_status", &st);
-    Ok(st)
+    res.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1177,6 +1631,10 @@ fn transcribe_recording(
     let lang = language.unwrap_or_else(|| settings.transcription_language.clone());
     let sep = separate_speakers.unwrap_or(settings.separate_speakers_default);
 
+    let key = job_key(&recording_id, chunk_id.as_deref());
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    state.cancel_tokens.lock().insert(key, cancel_flag);
+
     if let Some(cid) = &chunk_id {
         let _ = state.db.update_chunk_transcript(cid, "queued", None);
     } else {
@@ -1191,6 +1649,8 @@ fn transcribe_recording(
             "recordingId": recording_id,
             "chunkId": chunk_id,
             "status": "queued",
+            "percent": 0,
+            "stage": "queued",
             "message": "Na fila de transcrição..."
         }),
     );
@@ -1205,6 +1665,31 @@ fn transcribe_recording(
             separate_speakers: sep,
         })
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_transcription(
+    app: AppHandle,
+    state: State<Arc<AppState>>,
+    recording_id: String,
+    chunk_id: Option<String>,
+) -> Result<(), String> {
+    let key = job_key(&recording_id, chunk_id.as_deref());
+    if let Some(flag) = state.cancel_tokens.lock().get(&key) {
+        flag.store(true, Ordering::Relaxed);
+    }
+    let _ = app.emit(
+        "transcription_progress",
+        serde_json::json!({
+            "recordingId": recording_id,
+            "chunkId": chunk_id,
+            "status": "cancelling",
+            "percent": 0,
+            "stage": "cancelling",
+            "message": "Cancelando transcrição..."
+        }),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -1302,10 +1787,12 @@ fn export_transcript(
         .map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c })
         .collect();
     let suffix = &recording_id[recording_id.len().saturating_sub(4)..];
-    let out_path = state
-        .paths
-        .recordings_dir
-        .join(format!("{safe_title}_{suffix}.{format}"));
+    let target_dir = Path::new(&rec.file_path)
+        .parent()
+        .filter(|p| p.exists())
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| current_recordings_root(&state));
+    let out_path = target_dir.join(format!("{safe_title}_{suffix}.{format}"));
     std::fs::write(&out_path, &content).map_err(|e| e.to_string())?;
 
     Ok(serde_json::json!({
@@ -1321,11 +1808,13 @@ fn update_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     state.db.save_settings(&settings).map_err(|e| e.to_string())?;
-    state
-        .audio
-        .lock()
-        .set_realtime_enabled(settings.realtime_transcription_enabled);
+    {
+        let audio = state.audio.lock();
+        audio.set_realtime_enabled(settings.realtime_transcription_enabled);
+        audio.set_gains(settings.mic_gain, settings.system_gain);
+    }
     state.broadcast_status(&app);
+    let _ = app.emit("settings_updated", &settings);
     Ok(settings)
 }
 
@@ -1335,7 +1824,7 @@ fn open_folder_in_explorer(state: State<Arc<AppState>>, path: Option<String>) {
         .map(PathBuf::from)
         .map(|p| if p.is_file() { p.parent().unwrap_or(&p).to_path_buf() } else { p })
         .filter(|p| p.exists())
-        .unwrap_or_else(|| state.paths.recordings_dir.clone());
+        .unwrap_or_else(|| current_recordings_root(&state));
     let _ = Command::new("explorer.exe").arg(target).spawn();
 }
 
@@ -1755,12 +2244,58 @@ fn fmt_clock(sec: f64) -> String {
     }
 }
 
-async fn process_offline_job(app: &AppHandle, state: &Arc<AppState>, job: OfflineJob) -> anyhow::Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn run_asr_for_file(
+    state: &Arc<AppState>,
+    model: &WhisperModelInfo,
+    opts: &AsrRunOptions,
+    input_path: &Path,
+    language: &str,
+    cancel: Arc<AtomicBool>,
+    on_progress: ProgressCallback,
+) -> anyhow::Result<Vec<TranscriptSegment>> {
+    state
+        .asr
+        .transcribe_file(
+            &state.paths,
+            &state.hw,
+            &model.id,
+            input_path,
+            language,
+            opts,
+            cancel,
+            on_progress,
+        )
+        .await
+}
+
+async fn process_offline_job(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    job: OfflineJob,
+    cancel: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        anyhow::bail!("CANCELLED");
+    }
+
     let settings = state.db.get_settings();
-    let use_gpu = settings.whisper_use_gpu && state.hw.recommended_whisper_gpu;
+    let asr_opts = AsrRunOptions::from_settings(&settings);
 
     let model = model_manager::resolve_model(&state.paths, &job.model_id, Some("robust"))
-        .ok_or_else(|| anyhow::anyhow!("Nenhum modelo Whisper baixado. Baixe um modelo nas Configurações."))?;
+        .ok_or_else(|| anyhow::anyhow!("Nenhum modelo baixado. Baixe um modelo nas Configurações."))?;
+
+    if state.asr.get_status().loaded_model_id.as_deref() != Some(model.id.as_str()) {
+        let _ = app.emit(
+            "whisper_engine_status",
+            WhisperEngineStatus {
+                state: "loading".into(),
+                loaded_model_id: Some(model.id.clone()),
+                using_gpu: false,
+                message: format!("Carregando {}...", model.name),
+            },
+        );
+    }
 
     if let Some(cid) = &job.chunk_id {
         state.db.update_chunk_transcript(cid, "running", None)?;
@@ -1769,15 +2304,44 @@ async fn process_offline_job(app: &AppHandle, state: &Arc<AppState>, job: Offlin
             .db
             .update_recording_transcript_status(&job.recording_id, "running", Some(&model.id))?;
     }
-    let _ = app.emit(
-        "transcription_progress",
-        serde_json::json!({
-            "recordingId": job.recording_id,
-            "chunkId": job.chunk_id,
-            "status": "running",
-            "message": format!("Transcrevendo com {}...", model.name)
-        }),
-    );
+
+    let emit_progress = |pct: u8, stage: &str, msg: String| {
+        let _ = app.emit(
+            "transcription_progress",
+            serde_json::json!({
+                "recordingId": job.recording_id,
+                "chunkId": job.chunk_id,
+                "status": "running",
+                "percent": pct,
+                "stage": stage,
+                "message": msg
+            }),
+        );
+    };
+
+    emit_progress(2, "loading", format!("Iniciando com {}...", model.name));
+
+    let make_cb = |scale_min: f64, scale_max: f64, stage_name: &'static str| -> ProgressCallback {
+        let app_c = app.clone();
+        let rid = job.recording_id.clone();
+        let cid = job.chunk_id.clone();
+        Arc::new(move |pct: u8, msg: String| {
+            let mapped = (scale_min + (pct as f64 / 100.0) * (scale_max - scale_min))
+                .round()
+                .clamp(1.0, 99.0) as u8;
+            let _ = app_c.emit(
+                "transcription_progress",
+                serde_json::json!({
+                    "recordingId": rid,
+                    "chunkId": cid,
+                    "status": "running",
+                    "percent": mapped,
+                    "stage": stage_name,
+                    "message": msg
+                }),
+            );
+        })
+    };
 
     let mut segments: Vec<TranscriptSegment> = if let Some(cid) = &job.chunk_id {
         let chunk = state
@@ -1785,19 +2349,17 @@ async fn process_offline_job(app: &AppHandle, state: &Arc<AppState>, job: Offlin
             .list_chunks(&job.recording_id)?
             .into_iter()
             .find(|c| &c.id == cid)
-            .ok_or_else(|| anyhow::anyhow!("Chunk não encontrado."))?;
-        state
-            .whisper
-            .transcribe_file(
-                &state.hw,
-                &state.paths.temp_dir,
-                &model.id,
-                Path::new(&model.local_path),
-                use_gpu,
-                Path::new(&chunk.file_path),
-                &job.language,
-            )
-            .await?
+            .ok_or_else(|| anyhow::anyhow!("Recorte não encontrado."))?;
+        run_asr_for_file(
+            state,
+            &model,
+            &asr_opts,
+            Path::new(&chunk.file_path),
+            &job.language,
+            cancel.clone(),
+            make_cb(4.0, 96.0, "transcribing"),
+        )
+        .await?
     } else {
         let rec = state
             .db
@@ -1821,38 +2383,69 @@ async fn process_offline_job(app: &AppHandle, state: &Arc<AppState>, job: Offlin
             let mic_p = PathBuf::from(rec.mic_track_path.unwrap());
             let sys_p = PathBuf::from(rec.sys_track_path.unwrap());
 
-            let mut mic_segs = state
-                .whisper
-                .transcribe_file(
-                    &state.hw,
-                    &state.paths.temp_dir,
-                    &model.id,
-                    Path::new(&model.local_path),
-                    use_gpu,
-                    &mic_p,
-                    &job.language,
-                )
-                .await?;
+            emit_progress(5, "mic", "Transcrevendo faixa Você (microfone)...".into());
+            let mut mic_segs = run_asr_for_file(
+                state,
+                &model,
+                &asr_opts,
+                &mic_p,
+                &job.language,
+                cancel.clone(),
+                make_cb(5.0, 48.0, "mic"),
+            )
+            .await?;
             for s in &mut mic_segs {
                 s.speaker = Some("Você".into());
             }
 
-            let mut sys_segs = state
-                .whisper
-                .transcribe_file(
-                    &state.hw,
-                    &state.paths.temp_dir,
-                    &model.id,
-                    Path::new(&model.local_path),
-                    use_gpu,
-                    &sys_p,
-                    &job.language,
-                )
-                .await?;
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("CANCELLED");
+            }
+
+            emit_progress(50, "system", "Transcrevendo faixa Sistema...".into());
+            let mut sys_segs = run_asr_for_file(
+                state,
+                &model,
+                &asr_opts,
+                &sys_p,
+                &job.language,
+                cancel.clone(),
+                make_cb(50.0, 90.0, "system"),
+            )
+            .await?;
+
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("CANCELLED");
+            }
 
             if diar_status.is_installed && !sys_segs.is_empty() {
-                if let Ok(spans) = diarization::run_diarization(&state.paths, &sys_p) {
-                    diarization::assign_speakers_to_segments(&mut sys_segs, &spans, None);
+                emit_progress(92, "diarization", "Separando locutores (Sherpa-ONNX)...".into());
+                match diarization::run_diarization_with_control(
+                    &state.paths,
+                    &state.hw,
+                    &sys_p,
+                    &asr_opts.preprocess,
+                    settings.diarization_threshold,
+                    settings.diarization_num_speakers,
+                    settings.asr_threads,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(spans) => {
+                        diarization::assign_speakers_to_segments(&mut sys_segs, &spans, None);
+                    }
+                    Err(e) => {
+                        if e.to_string().contains("CANCELLED") || cancel.load(Ordering::Relaxed) {
+                            anyhow::bail!("CANCELLED");
+                        }
+                        eprintln!("Aviso na diarização (faixa Sistema): {e}");
+                        emit_progress(
+                            94,
+                            "diarization_warn",
+                            format!("Diarização ignorada nesta faixa: {e}"),
+                        );
+                    }
                 }
             }
             for s in &mut sys_segs {
@@ -1869,56 +2462,55 @@ async fn process_offline_job(app: &AppHandle, state: &Arc<AppState>, job: Offlin
                 .audio_path
                 .filter(|p| Path::new(p).exists())
                 .unwrap_or(rec.file_path);
-            let mut segs = state
-                .whisper
-                .transcribe_file(
-                    &state.hw,
-                    &state.paths.temp_dir,
-                    &model.id,
-                    Path::new(&model.local_path),
-                    use_gpu,
-                    Path::new(&main_input),
-                    &job.language,
-                )
-                .await?;
+            let mut segs = run_asr_for_file(
+                state,
+                &model,
+                &asr_opts,
+                Path::new(&main_input),
+                &job.language,
+                cancel.clone(),
+                make_cb(4.0, 88.0, "transcribing"),
+            )
+            .await?;
+
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("CANCELLED");
+            }
 
             if job.separate_speakers && diar_status.is_installed && !segs.is_empty() {
-                // Converte para 16k mono temp e executa Sherpa-ONNX
-                let tmp_16k = state
-                    .paths
-                    .temp_dir
-                    .join(format!("diar_{}.wav", uuid::Uuid::new_v4().simple()));
-                if state.hw.has_ffmpeg {
-                    let mut cmd = Command::new(&state.hw.ffmpeg_path);
-                    cmd.args([
-                        "-y",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-i",
-                        &main_input,
-                        "-vn",
-                        "-ac",
-                        "1",
-                        "-ar",
-                        "16000",
-                        "-c:a",
-                        "pcm_s16le",
-                        &tmp_16k.to_string_lossy(),
-                    ]);
-                    if cmd.status().map(|s| s.success()).unwrap_or(false) && tmp_16k.exists() {
-                        if let Ok(spans) = diarization::run_diarization(&state.paths, &tmp_16k) {
-                            diarization::assign_speakers_to_segments(&mut segs, &spans, None);
-                        }
+                emit_progress(90, "diarization", "Separando locutores (Sherpa-ONNX)...".into());
+                match diarization::run_diarization_with_control(
+                    &state.paths,
+                    &state.hw,
+                    Path::new(&main_input),
+                    &asr_opts.preprocess,
+                    settings.diarization_threshold,
+                    settings.diarization_num_speakers,
+                    settings.asr_threads,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(spans) => {
+                        diarization::assign_speakers_to_segments(&mut segs, &spans, None);
                     }
-                    let _ = std::fs::remove_file(&tmp_16k);
+                    Err(e) => {
+                        if e.to_string().contains("CANCELLED") || cancel.load(Ordering::Relaxed) {
+                            anyhow::bail!("CANCELLED");
+                        }
+                        eprintln!("Aviso na diarização (faixa única): {e}");
+                        emit_progress(
+                            94,
+                            "diarization_warn",
+                            format!("Diarização não conseguiu separar locutores: {e}"),
+                        );
+                    }
                 }
             }
             segs
         }
     };
 
-    // Aplica aliases já salvos caso existam
     if job.chunk_id.is_none() {
         if let Ok(aliases) = state.db.list_speaker_aliases(&job.recording_id) {
             for s in &mut segments {
@@ -1943,13 +2535,15 @@ async fn process_offline_job(app: &AppHandle, state: &Arc<AppState>, job: Offlin
         created_at: chrono::Utc::now().timestamp_millis(),
     })?;
 
-    let _ = app.emit("whisper_engine_status", state.whisper.get_status());
+    let _ = app.emit("whisper_engine_status", combined_engine_status(state));
     let _ = app.emit(
         "transcription_progress",
         serde_json::json!({
             "recordingId": job.recording_id,
             "chunkId": job.chunk_id,
             "status": "done",
+            "percent": 100,
+            "stage": "done",
             "message": "Transcrição concluída"
         }),
     );
@@ -1964,7 +2558,7 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> anyhow::Result<()> {
     let sep1 = PredefinedMenuItem::separator(app)?;
     let rec_i = MenuItem::with_id(app, "toggle_rec", "Iniciar / Parar Gravação (Ctrl+Shift+R)", true, None::<&str>)?;
     let pause_i = MenuItem::with_id(app, "toggle_pause", "Pausar / Retomar (Ctrl+Shift+P)", true, None::<&str>)?;
-    let mrk_i = MenuItem::with_id(app, "add_marker", "Marcar Chunk (Ctrl+Shift+M)", true, None::<&str>)?;
+    let mrk_i = MenuItem::with_id(app, "add_marker", "Marcar Momento (Ctrl+Shift+M)", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_i = MenuItem::with_id(app, "quit", "Sair do GravadorPP", true, None::<&str>)?;
 
@@ -2007,7 +2601,7 @@ fn setup_tray(app: &AppHandle, state: &Arc<AppState>) -> anyhow::Result<()> {
                 add_marker_impl(app, &st_menu, None);
             }
             "quit" => {
-                st_menu.whisper.stop();
+                st_menu.asr.unload_all();
                 app.exit(0);
             }
             _ => {}
@@ -2109,10 +2703,22 @@ pub fn run() {
     paths.ensure_dirs().expect("Falha ao criar diretórios locais");
     let hw = hardware::detect_hardware();
     let db = Arc::new(DatabaseService::new(paths.clone()).expect("Falha ao abrir SQLite"));
-    let whisper = Arc::new(WhisperEngine::new(hw.clone()));
+    let initial_settings = db.get_settings();
+    let initial_root = initial_settings
+        .recordings_root_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| paths.recordings_dir.clone());
+    let _ = std::fs::create_dir_all(&initial_root);
+    let recordings_root = Arc::new(RwLock::new(initial_root));
+    let asr = Arc::new(AsrManager::new(hw.clone()));
 
-    let media_port = tauri::async_runtime::block_on(media_server::start_media_server(paths.data_root.clone()))
-        .expect("Falha ao iniciar servidor de mídia local");
+    let media_port = tauri::async_runtime::block_on(media_server::start_media_server(
+        paths.data_root.clone(),
+        recordings_root.clone(),
+    ))
+    .expect("Falha ao iniciar servidor de mídia local");
     let media_base_url = format!("http://127.0.0.1:{media_port}");
 
     let (offline_tx, mut offline_rx) = mpsc::unbounded_channel::<OfflineJob>();
@@ -2120,9 +2726,10 @@ pub fn run() {
 
     let state = Arc::new(AppState {
         paths,
+        recordings_root,
         hw: hw.clone(),
         db,
-        whisper,
+        asr,
         audio: Mutex::new(AudioRecorder::new()),
         screen: Mutex::new(ScreenRecorder::new(hw)),
         media_base_url,
@@ -2132,6 +2739,7 @@ pub fn run() {
         }),
         offline_tx,
         realtime_tx,
+        cancel_tokens: Mutex::new(HashMap::new()),
         pill_visible: Mutex::new(!start_invisible),
         studio_visible: Mutex::new(!start_invisible && !start_pill),
     });
@@ -2171,7 +2779,7 @@ pub fn run() {
                 if let Ok(Some(mon)) = p.primary_monitor() {
                     let mw = mon.size().width as i32;
                     let scale = mon.scale_factor();
-                    let pill_px = (448.0 * scale) as i32;
+                    let pill_px = (492.0 * scale) as i32;
                     let x = (mw - pill_px) / 2;
                     let y = (18.0 * scale) as i32;
                     let _ = p.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }));
@@ -2186,47 +2794,102 @@ pub fn run() {
             let app_off = handle.clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(job) = offline_rx.recv().await {
-                    if let Err(err) = process_offline_job(&app_off, &st_off, job.clone()).await {
-                        if let Some(cid) = &job.chunk_id {
-                            let _ = st_off.db.update_chunk_transcript(cid, "error", Some(&err.to_string()));
+                    let key = job_key(&job.recording_id, job.chunk_id.as_deref());
+                    let cancel = {
+                        let mut map = st_off.cancel_tokens.lock();
+                        map.entry(key.clone())
+                            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                            .clone()
+                    };
+
+                    let res = process_offline_job(&app_off, &st_off, job.clone(), cancel.clone()).await;
+                    st_off.cancel_tokens.lock().remove(&key);
+                    let _ = app_off.emit("whisper_engine_status", combined_engine_status(&st_off));
+
+                    if let Err(err) = res {
+                        let msg = err.to_string();
+                        if msg.contains("CANCELLED") || cancel.load(Ordering::Relaxed) {
+                            if let Some(cid) = &job.chunk_id {
+                                let has_old = st_off
+                                    .db
+                                    .list_chunks(&job.recording_id)
+                                    .ok()
+                                    .and_then(|v| v.into_iter().find(|c| &c.id == cid))
+                                    .and_then(|c| c.transcript_text)
+                                    .is_some();
+                                let restore = if has_old { "done" } else { "none" };
+                                let _ = st_off.db.update_chunk_transcript(cid, restore, None);
+                            } else {
+                                let has_old = st_off
+                                    .db
+                                    .get_transcript(&job.recording_id, None)
+                                    .ok()
+                                    .flatten()
+                                    .is_some();
+                                let restore = if has_old { "done" } else { "none" };
+                                let _ = st_off.db.update_recording_transcript_status(
+                                    &job.recording_id,
+                                    restore,
+                                    None,
+                                );
+                            }
+                            let _ = app_off.emit(
+                                "transcription_progress",
+                                serde_json::json!({
+                                    "recordingId": job.recording_id,
+                                    "chunkId": job.chunk_id,
+                                    "status": "cancelled",
+                                    "percent": 0,
+                                    "stage": "cancelled",
+                                    "message": "Transcrição cancelada."
+                                }),
+                            );
+                            let _ = app_off.emit("recordings_changed", ());
                         } else {
-                            let _ = st_off
-                                .db
-                                .update_recording_transcript_status(&job.recording_id, "error", Some(&job.model_id));
+                            if let Some(cid) = &job.chunk_id {
+                                let _ = st_off.db.update_chunk_transcript(cid, "error", Some(&msg));
+                            } else {
+                                let _ = st_off.db.update_recording_transcript_status(
+                                    &job.recording_id,
+                                    "error",
+                                    Some(&job.model_id),
+                                );
+                            }
+                            let _ = app_off.emit(
+                                "transcription_progress",
+                                serde_json::json!({
+                                    "recordingId": job.recording_id,
+                                    "chunkId": job.chunk_id,
+                                    "status": "error",
+                                    "percent": 0,
+                                    "stage": "error",
+                                    "message": msg
+                                }),
+                            );
                         }
-                        let _ = app_off.emit(
-                            "transcription_progress",
-                            serde_json::json!({
-                                "recordingId": job.recording_id,
-                                "chunkId": job.chunk_id,
-                                "status": "error",
-                                "message": err.to_string()
-                            }),
-                        );
                     }
                 }
             });
 
-            // Worker tempo real (usa whisper-rs embutido quente na memória)
+            // Worker tempo real unificado (Nemotron 3.5 quente na RAM)
             let st_rt = state_setup.clone();
             let app_rt = handle.clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(chunk) = realtime_rx.recv().await {
                     let settings = st_rt.db.get_settings();
-                    if let Some(m) = model_manager::resolve_model(
+                    if let Some(m) = model_manager::resolve_realtime_model(
                         &st_rt.paths,
                         &settings.realtime_model_id,
-                        Some("realtime"),
                     ) {
-                        let use_gpu = settings.whisper_use_gpu && st_rt.hw.recommended_whisper_gpu;
+                        let opts = AsrRunOptions::from_settings(&settings);
                         if let Ok(segs) = st_rt
-                            .whisper
-                            .transcribe_pcm_f32(
+                            .asr
+                            .transcribe_realtime_pcm(
+                                &st_rt.paths,
                                 &m.id,
-                                Path::new(&m.local_path),
-                                use_gpu,
                                 chunk.samples_16k,
                                 &settings.transcription_language,
+                                &opts,
                             )
                             .await
                         {
@@ -2283,7 +2946,7 @@ pub fn run() {
                 }
             });
 
-            // Pré-aquecimento automático opcional do modelo Whisper em memória (desligado por padrão)
+            // Pré-aquecimento automático opcional do modelo ASR escolhido (qualquer engine)
             let st_warm = state_setup.clone();
             let app_warm = handle.clone();
             tauri::async_runtime::spawn(async move {
@@ -2291,18 +2954,35 @@ pub fn run() {
                 if !settings.auto_warmup_model {
                     return;
                 }
-                let target_id = if settings.realtime_transcription_enabled {
-                    &settings.realtime_model_id
+                let m_opt = if settings.realtime_transcription_enabled {
+                    model_manager::resolve_realtime_model(
+                        &st_warm.paths,
+                        &settings.realtime_model_id,
+                    )
                 } else {
-                    &settings.robust_model_id
+                    model_manager::resolve_model(&st_warm.paths, &settings.robust_model_id, None)
                 };
-                if let Some(m) = model_manager::resolve_model(&st_warm.paths, target_id, None) {
-                    let use_gpu = settings.whisper_use_gpu && st_warm.hw.recommended_whisper_gpu;
+                if let Some(m) = m_opt {
+                    let opts = AsrRunOptions::from_settings(&settings);
+                    let _ = app_warm.emit(
+                        "whisper_engine_status",
+                        WhisperEngineStatus {
+                            state: "loading".into(),
+                            loaded_model_id: Some(m.id.clone()),
+                            using_gpu: false,
+                            message: format!("Carregando {}...", m.name),
+                        },
+                    );
                     let _ = st_warm
-                        .whisper
-                        .ensure_model_loaded(&m.id, Path::new(&m.local_path), use_gpu)
+                        .asr
+                        .load_model(
+                            &st_warm.paths,
+                            &m.id,
+                            &settings.transcription_language,
+                            &opts,
+                        )
                         .await;
-                    let _ = app_warm.emit("whisper_engine_status", st_warm.whisper.get_status());
+                    let _ = app_warm.emit("whisper_engine_status", combined_engine_status(&st_warm));
                 }
             });
 
@@ -2326,11 +3006,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_init_state,
+            list_monitors,
+            list_devices,
             start_recording,
             stop_recording,
             pause_recording,
             set_realtime_enabled,
             add_marker,
+            add_marker_at,
+            rename_marker,
             delete_marker,
             switch_to_pill,
             enter_invisible,
@@ -2345,8 +3029,12 @@ pub fn run() {
             create_folder,
             delete_folder,
             list_folders,
+            select_recordings_root_dir,
+            reset_recordings_root_dir,
             get_waveform,
             cut_chunk,
+            preview_auto_chunks,
+            apply_auto_chunks,
             auto_chunk_silence,
             split_by_markers,
             delete_chunk,
@@ -2364,6 +3052,7 @@ pub fn run() {
             install_diarization,
             warmup_whisper,
             transcribe_recording,
+            cancel_transcription,
             rename_speaker,
             export_transcript,
             update_settings,

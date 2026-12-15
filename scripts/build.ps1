@@ -27,18 +27,6 @@ foreach ($dll in @("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll
     if (Test-Path $src) { Copy-Item $src "$ResDir\$dll" -Force }
 }
 
-# Garante aliases libggml*.a caso whisper-rs-sys já tenha rodado CMake em builds anteriores
-$wsOutDirs = Get-ChildItem (Join-Path $Root "src-tauri\target\release\build\whisper-rs-sys\*\out") -ErrorAction SilentlyContinue
-foreach ($outDir in $wsOutDirs) {
-    foreach ($name in @("ggml", "ggml-base", "ggml-cpu", "ggml-vulkan")) {
-        $found = Get-ChildItem $outDir.FullName -Recurse -Filter "$name.a" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($found) {
-            Copy-Item $found.FullName (Join-Path $found.DirectoryName "lib$name.a") -Force
-            Copy-Item $found.FullName (Join-Path $outDir.FullName "lib$name.a") -Force
-        }
-    }
-}
-
 Write-Host "=== [2/4] Compilando GravadorPP.exe + Instalador NSIS (Tauri v2) ===" -ForegroundColor Cyan
 Push-Location $Root
 try {
@@ -71,7 +59,7 @@ $Sc = $Wsh.CreateShortcut((Join-Path $Root "GravadorPP.lnk"))
 $Sc.TargetPath = Join-Path $AppDir "GravadorPP.exe"
 $Sc.WorkingDirectory = $AppDir
 $Sc.IconLocation = Join-Path $Root "src-tauri\icons\icon.ico"
-$Sc.Description = "GravadorPP — Gravador Local + Transcrição Whisper Vulkan"
+$Sc.Description = "GravadorPP — Gravador Local + Transcrição ONNX"
 $Sc.Save()
 
 Write-Host "Concluído! Use GravadorPP.lnk, app\GravadorPP.exe ou installer\$($NsisOut.Name)." -ForegroundColor Green

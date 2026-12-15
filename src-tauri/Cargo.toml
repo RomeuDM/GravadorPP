@@ -1,7 +1,7 @@
 [package]
 name = "gravadorpp"
 version = "2.0.0"
-description = "Gravador 100% local de áudio/tela, chunks e transcrição com Whisper + Vulkan + Diarização"
+description = "Gravador 100% local de áudio/tela, chunks e transcrição com ONNX Runtime + Sherpa-ONNX"
 authors = ["GravadorPP"]
 edition = "2021"
 
@@ -36,6 +36,9 @@ dirs = "5"
 anyhow = "1"
 futures-util = "0.3"
 parking_lot = "0.12"
-whisper-rs = { version = "0.16", features = ["vulkan"] }
 drag = "2.1"
 rfd = { version = "0.18", default-features = false }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22"] }
+rustfft = "6.4"
+urlencoding = "2.1"
+libloading = "0.8"

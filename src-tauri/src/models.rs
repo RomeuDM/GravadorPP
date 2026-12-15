@@ -89,6 +89,13 @@ pub struct ChunkItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChunkPreview {
+    pub start_seconds: f64,
+    pub end_seconds: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TranscriptSegment {
     pub start: f64,
     pub end: f64,
@@ -120,6 +127,27 @@ pub struct SpeakerAlias {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub scale_factor: f64,
+    pub is_primary: bool,
+}
+
+fn default_model_engine() -> String {
+    "whisper".to_string()
+}
+
+fn default_model_str() -> String {
+    String::new()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WhisperModelInfo {
     pub id: String,
     pub name: String,
@@ -128,6 +156,20 @@ pub struct WhisperModelInfo {
     pub expected_size_mb: u64,
     pub estimated_ram: String,
     pub role: String,
+    #[serde(default = "default_model_engine")]
+    pub engine: String,
+    #[serde(default = "default_model_str")]
+    pub family: String,
+    #[serde(default = "default_model_str")]
+    pub badge: String,
+    #[serde(default)]
+    pub supports_realtime: bool,
+    #[serde(default = "default_true")]
+    pub supports_offline: bool,
+    #[serde(default = "default_true")]
+    pub supports_keep_warm: bool,
+    #[serde(default = "default_model_str")]
+    pub languages: String,
     pub description: String,
     pub is_downloaded: bool,
     pub actual_size_bytes: u64,
@@ -157,6 +199,34 @@ fn default_true() -> bool {
     true
 }
 
+fn default_asr_target_rms() -> f32 {
+    0.15
+}
+fn default_asr_max_gain() -> f32 {
+    10.0
+}
+fn default_asr_highpass_hz() -> f32 {
+    75.0
+}
+fn default_decoding_method() -> String {
+    "greedy_search".to_string()
+}
+fn default_beam_size() -> i32 {
+    4
+}
+fn default_speech_window_max_sec() -> f64 {
+    18.0
+}
+fn default_hotwords_score() -> f32 {
+    1.5
+}
+fn default_diarization_threshold() -> f32 {
+    0.58
+}
+fn default_diarization_num_speakers() -> i32 {
+    -1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -173,6 +243,10 @@ pub struct AppSettings {
     pub loopback_device_id: Option<String>,
     pub mic_gain: f32,
     pub system_gain: f32,
+    #[serde(default = "default_true")]
+    pub auto_normalize_asr_audio: bool,
+    #[serde(default)]
+    pub selected_monitor_index: usize,
     pub realtime_transcription_enabled: bool,
     pub separate_speakers_default: bool,
     pub realtime_model_id: String,
@@ -185,6 +259,34 @@ pub struct AppSettings {
     pub pill_x: i32,
     pub pill_y: i32,
     pub default_folder_id: String,
+    #[serde(default)]
+    pub recordings_root_dir: Option<String>,
+    #[serde(default = "default_asr_target_rms")]
+    pub asr_target_rms: f32,
+    #[serde(default = "default_asr_max_gain")]
+    pub asr_max_gain: f32,
+    #[serde(default = "default_asr_highpass_hz")]
+    pub asr_highpass_hz: f32,
+    #[serde(default = "default_decoding_method")]
+    pub asr_decoding_method: String,
+    #[serde(default = "default_beam_size")]
+    pub asr_beam_size: i32,
+    #[serde(default = "default_speech_window_max_sec")]
+    pub asr_speech_window_max_sec: f64,
+    #[serde(default)]
+    pub asr_threads: usize,
+    #[serde(default)]
+    pub asr_hotwords: String,
+    #[serde(default = "default_hotwords_score")]
+    pub asr_hotwords_score: f32,
+    #[serde(default = "default_true")]
+    pub cohere_use_punct: bool,
+    #[serde(default = "default_true")]
+    pub cohere_use_itn: bool,
+    #[serde(default = "default_diarization_threshold")]
+    pub diarization_threshold: f32,
+    #[serde(default = "default_diarization_num_speakers")]
+    pub diarization_num_speakers: i32,
 }
 
 impl Default for AppSettings {
@@ -199,18 +301,34 @@ impl Default for AppSettings {
             loopback_device_id: None,
             mic_gain: 1.0,
             system_gain: 1.0,
+            auto_normalize_asr_audio: true,
+            selected_monitor_index: 0,
             realtime_transcription_enabled: false,
             separate_speakers_default: true,
-            realtime_model_id: "base-q5_1".into(),
-            robust_model_id: "large-v3-turbo-q5_0".into(),
+            realtime_model_id: "nemotron-3.5-asr-streaming-0.6b-int8".into(),
+            robust_model_id: "parakeet-tdt-0.6b-v3-int8".into(),
             transcription_language: "pt".into(),
             preferred_video_encoder: "auto".into(),
             preferred_screen_capture: "auto".into(),
-            whisper_use_gpu: true,
+            whisper_use_gpu: false,
             screen_fps: 24,
             pill_x: -1,
             pill_y: 20,
             default_folder_id: "folder-geral".into(),
+            recordings_root_dir: None,
+            asr_target_rms: 0.15,
+            asr_max_gain: 10.0,
+            asr_highpass_hz: 75.0,
+            asr_decoding_method: "greedy_search".into(),
+            asr_beam_size: 4,
+            asr_speech_window_max_sec: 18.0,
+            asr_threads: 0,
+            asr_hotwords: String::new(),
+            asr_hotwords_score: 1.5,
+            cohere_use_punct: true,
+            cohere_use_itn: true,
+            diarization_threshold: 0.58,
+            diarization_num_speakers: -1,
         }
     }
 }
@@ -264,6 +382,7 @@ pub struct InitStateResponse {
     pub hardware: HardwareProfile,
     pub settings: AppSettings,
     pub devices: Vec<AudioDeviceItem>,
+    pub monitors: Vec<MonitorInfo>,
     pub folders: Vec<FolderItem>,
     pub models: Vec<WhisperModelInfo>,
     pub diarization: DiarizationStatus,

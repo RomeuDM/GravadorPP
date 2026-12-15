@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 pub struct AppPaths {
     pub data_root: PathBuf,
     pub recordings_dir: PathBuf,
+    pub tracks_dir: PathBuf,
     pub chunks_dir: PathBuf,
     pub models_dir: PathBuf,
     pub diarization_dir: PathBuf,
@@ -20,6 +21,7 @@ impl AppPaths {
     pub fn from_root(data_root: PathBuf) -> Self {
         Self {
             recordings_dir: data_root.join("recordings"),
+            tracks_dir: data_root.join("tracks"),
             chunks_dir: data_root.join("chunks"),
             models_dir: data_root.join("models"),
             diarization_dir: data_root.join("diarization"),
@@ -32,6 +34,7 @@ impl AppPaths {
     pub fn ensure_dirs(&self) -> anyhow::Result<()> {
         std::fs::create_dir_all(&self.data_root)?;
         std::fs::create_dir_all(&self.recordings_dir)?;
+        std::fs::create_dir_all(&self.tracks_dir)?;
         std::fs::create_dir_all(&self.chunks_dir)?;
         std::fs::create_dir_all(&self.models_dir)?;
         std::fs::create_dir_all(&self.diarization_dir)?;
@@ -44,6 +47,8 @@ impl AppPaths {
             let s = rel.to_string_lossy().replace('\\', "/");
             return format!("/{s}");
         }
-        String::new()
+        let raw = full_path.to_string_lossy();
+        let encoded = urlencoding::encode(&raw);
+        format!("/local-file?p={encoded}")
     }
 }
