@@ -18,6 +18,24 @@ struct MediaServerState {
     recordings_root: Arc<RwLock<PathBuf>>,
 }
 
+fn normalize_path_key(p: &Path) -> String {
+    let base = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    base.to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+fn is_path_within_root(canon_file: &Path, root: &Path) -> bool {
+    if !root.exists() {
+        return false;
+    }
+    let f = normalize_path_key(canon_file);
+    let r = normalize_path_key(root);
+    let prefix = if r.ends_with('/') { r } else { format!("{r}/") };
+    f.starts_with(&prefix)
+}
+
 async fn serve_local_file(
     State(state): State<MediaServerState>,
     Query(params): Query<HashMap<String, String>>,
@@ -31,13 +49,9 @@ async fn serve_local_file(
         return (StatusCode::NOT_FOUND, "Arquivo não encontrado").into_response();
     };
 
-    let allowed_data = std::fs::canonicalize(&state.data_root)
-        .map(|root| canon_file.starts_with(&root))
-        .unwrap_or(false);
+    let allowed_data = is_path_within_root(&canon_file, &state.data_root);
     let rec_root = state.recordings_root.read().clone();
-    let allowed_rec = std::fs::canonicalize(&rec_root)
-        .map(|root| canon_file.starts_with(&root))
-        .unwrap_or(false);
+    let allowed_rec = is_path_within_root(&canon_file, &rec_root);
 
     if !allowed_data && !allowed_rec {
         return (StatusCode::FORBIDDEN, "Acesso negado fora das pastas autorizadas").into_response();

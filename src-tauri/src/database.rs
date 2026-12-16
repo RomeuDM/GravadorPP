@@ -285,7 +285,6 @@ impl DatabaseService {
         active_recording_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let _ = std::fs::create_dir_all(root_dir);
-        let _ = self.prune_missing_files(active_recording_id);
 
         let palette = ["#10b981", "#f59e0b", "#06b6d4", "#ec4899", "#8b5cf6", "#3b82f6"];
         let mut folder_by_lower_name: HashMap<String, String> = HashMap::new();
@@ -326,11 +325,7 @@ impl DatabaseService {
                         return None;
                     }
                     let name = e.file_name().to_string_lossy().to_string();
-                    let low = name.to_lowercase();
-                    if name.starts_with('.')
-                        || name.starts_with('_')
-                        || matches!(low.as_str(), "chunks" | "temp" | "models" | "diarization" | "tracks")
-                    {
+                    if should_ignore_subdir_name(&name) {
                         return None;
                     }
                     Some((name, p))
@@ -353,7 +348,180 @@ impl DatabaseService {
             }
         }
 
-        // Remove apenas pastas vazias sem nenhuma gravação que não existam mais em root_dir
+        // 3. Coleta arquivos candidatos no disco ANTES de podar ausentes (permite re-vincular arquivos movidos)
+        struct DiskCandidate {
+            path: PathBuf,
+            norm_key: String,
+            target_folder_id: String,
+            file_name_lower: String,
+            file_stem_lower: String,
+            size_bytes: u64,
+            created_at: i64,
+        }
+
+        let mut candidates: Vec<DiskCandidate> = Vec::new();
+        let mut push_candidate = |path: PathBuf, target_folder_id: &str| {
+            if !path.is_file() || !is_supported_media_file(&path) {
+                return;
+            }
+            let file_name_lower = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_ignored_media_filename(&file_name_lower) {
+                return;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else {
+                return;
+            };
+            if meta.len() < 128 {
+                return;
+            }
+            let file_stem_lower = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let created_at = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+            let norm_key = normalize_path_key(&path);
+            candidates.push(DiskCandidate {
+                path,
+                norm_key,
+                target_folder_id: target_folder_id.to_string(),
+                file_name_lower,
+                file_stem_lower,
+                size_bytes: meta.len(),
+                created_at,
+            });
+        };
+
+        if let Ok(entries) = std::fs::read_dir(root_dir) {
+            for entry in entries.flatten() {
+                push_candidate(entry.path(), "folder-geral");
+            }
+        }
+        for (_, sub_path, fid) in &subdir_entries {
+            let mut nested = Vec::new();
+            collect_media_files_recursive(sub_path, &mut nested);
+            for p in nested {
+                push_candidate(p, fid);
+            }
+        }
+
+        let mut idx_by_norm_key: HashMap<String, usize> = HashMap::with_capacity(candidates.len());
+        for (idx, c) in candidates.iter().enumerate() {
+            idx_by_norm_key.entry(c.norm_key.clone()).or_insert(idx);
+        }
+
+        // 4. Carrega gravações existentes e faz match exato + re-vínculo de movidos ANTES da poda
+        let existing_recs: Vec<(String, String, String, u64)> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare("SELECT id, folder_id, file_path, size_bytes FROM recordings")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3).unwrap_or(0).max(0) as u64,
+                ))
+            })?;
+            rows.filter_map(Result::ok).collect()
+        };
+
+        let mut claimed = vec![false; candidates.len()];
+        let mut missing_recs: Vec<(String, String, u64)> = Vec::new();
+
+        for (rec_id, existing_fid, fp, db_size) in existing_recs {
+            let key = normalize_path_key(Path::new(&fp));
+            if let Some(&cidx) = idx_by_norm_key.get(&key) {
+                claimed[cidx] = true;
+                let target_fid = &candidates[cidx].target_folder_id;
+                if target_fid != &existing_fid {
+                    let conn = self.conn.lock();
+                    let _ = conn.execute(
+                        "UPDATE recordings SET folder_id = ?1 WHERE id = ?2",
+                        params![target_fid, rec_id],
+                    );
+                }
+            } else if active_recording_id != Some(rec_id.as_str()) && !Path::new(&fp).exists() {
+                missing_recs.push((rec_id, fp, db_size));
+            }
+        }
+
+        for (rec_id, old_fp, db_size) in missing_recs {
+            let old_name_lower = Path::new(&old_fp)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let rec_id_lower = rec_id.to_ascii_lowercase();
+
+            // Prioridade 1: mesmo nome de arquivo e mesmo tamanho em bytes
+            let matched_idx = candidates
+                .iter()
+                .enumerate()
+                .position(|(i, c)| {
+                    !claimed[i]
+                        && !old_name_lower.is_empty()
+                        && c.file_name_lower == old_name_lower
+                        && c.size_bytes == db_size
+                })
+                // Prioridade 2: mesmo ID da gravação no stem do arquivo
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .enumerate()
+                        .position(|(i, c)| !claimed[i] && c.file_stem_lower == rec_id_lower)
+                })
+                // Prioridade 3: correspondência única por nome de arquivo
+                .or_else(|| {
+                    if old_name_lower.is_empty() {
+                        return None;
+                    }
+                    let hits: Vec<usize> = candidates
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, c)| !claimed[*i] && c.file_name_lower == old_name_lower)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if hits.len() == 1 {
+                        Some(hits[0])
+                    } else {
+                        None
+                    }
+                });
+
+            if let Some(cidx) = matched_idx {
+                claimed[cidx] = true;
+                let cand = &candidates[cidx];
+                let new_fp = cand.path.to_string_lossy().to_string();
+                let conn = self.conn.lock();
+                let _ = conn.execute(
+                    "UPDATE recordings
+                     SET folder_id = ?1,
+                         file_path = ?2,
+                         size_bytes = ?3,
+                         audio_path = CASE WHEN audio_path = ?4 THEN ?2 ELSE audio_path END
+                     WHERE id = ?5",
+                    params![
+                        cand.target_folder_id,
+                        new_fp,
+                        cand.size_bytes as i64,
+                        old_fp,
+                        rec_id
+                    ],
+                );
+            }
+        }
+
+        // 5. Agora sim poda gravações realmente ausentes e pastas vazias removidas no disco
+        let _ = self.prune_missing_files(active_recording_id);
         {
             let conn = self.conn.lock();
             let mut stmt = conn.prepare(
@@ -371,115 +539,52 @@ impl DatabaseService {
             }
         }
 
-        // 3. Mapeia gravações já conhecidas por path normalizado
-        let mut known_by_path: HashMap<String, (String, String)> = HashMap::new();
-        {
-            let conn = self.conn.lock();
-            let mut stmt = conn.prepare("SELECT id, folder_id, file_path FROM recordings")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })?;
-            for (id, fid, fp) in rows.flatten() {
-                known_by_path.insert(normalize_path_key(Path::new(&fp)), (id, fid));
-            }
-        }
-
-        // 4. Sincroniza raiz -> folder-geral e subpastas imediatas -> suas respectivas pastas
-        let mut scan_targets: Vec<(PathBuf, String)> = Vec::with_capacity(1 + subdir_entries.len());
-        scan_targets.push((root_dir.to_path_buf(), "folder-geral".into()));
-        for (_, sub_path, fid) in subdir_entries {
-            scan_targets.push((sub_path, fid));
-        }
-
-        for (dir_path, target_folder_id) in scan_targets {
-            let Ok(entries) = std::fs::read_dir(&dir_path) else {
+        // 6. Importa apenas arquivos novos ainda não vinculados a nenhuma gravação
+        for (idx, cand) in candidates.into_iter().enumerate() {
+            if claimed[idx] {
                 continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() || !is_supported_media_file(&path) {
-                    continue;
-                }
-                let file_name = entry.file_name().to_string_lossy().to_string();
-                let low_name = file_name.to_lowercase();
-                if low_name.ends_with(".undo.bak")
-                    || low_name.ends_with("_mic.wav")
-                    || low_name.ends_with("_sys.wav")
-                    || low_name.ends_with("_audio.wav")
-                {
-                    continue;
-                }
-
-                let key = normalize_path_key(&path);
-                if let Some((rec_id, existing_fid)) = known_by_path.get(&key) {
-                    if existing_fid != &target_folder_id {
-                        let conn = self.conn.lock();
-                        let _ = conn.execute(
-                            "UPDATE recordings SET folder_id = ?1 WHERE id = ?2",
-                            params![target_folder_id, rec_id],
-                        );
-                    }
-                    continue;
-                }
-
-                let meta = match std::fs::metadata(&path) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                if meta.len() < 128 {
-                    continue;
-                }
-
-                let ext = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let title = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Áudio")
-                    .to_string();
-                let created_at = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-                let duration_seconds = audio_editor::media_duration_seconds(hw, &path, &self.paths.temp_dir);
-                let rec = RecordingItem {
-                    id: format!("rec-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
-                    folder_id: target_folder_id.clone(),
-                    title,
-                    mode: if matches!(ext.as_str(), "mp4" | "webm") {
-                        "screen".into()
-                    } else {
-                        "mixed".into()
-                    },
-                    file_path: path.to_string_lossy().to_string(),
-                    audio_path: None,
-                    mic_track_path: None,
-                    sys_track_path: None,
-                    relative_media_url: self.paths.to_relative_media_url(&path),
-                    relative_audio_url: None,
-                    duration_seconds,
-                    size_bytes: meta.len(),
-                    notes: String::new(),
-                    tags: Vec::new(),
-                    transcript_status: "none".into(),
-                    transcript_model: None,
-                    created_at,
-                    chunk_count: 0,
-                    marker_count: 0,
-                    chunks: Vec::new(),
-                };
-                let _ = self.upsert_recording(&rec);
-                known_by_path.insert(key, (rec.id, target_folder_id.clone()));
             }
+            let ext = cand
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let title = cand
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Áudio")
+                .to_string();
+            let duration_seconds =
+                audio_editor::media_duration_seconds(hw, &cand.path, &self.paths.temp_dir);
+            let rec = RecordingItem {
+                id: format!("rec-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                folder_id: cand.target_folder_id,
+                title,
+                mode: if matches!(ext.as_str(), "mp4" | "webm") {
+                    "screen".into()
+                } else {
+                    "mixed".into()
+                },
+                file_path: cand.path.to_string_lossy().to_string(),
+                audio_path: None,
+                mic_track_path: None,
+                sys_track_path: None,
+                relative_media_url: self.paths.to_relative_media_url(&cand.path),
+                relative_audio_url: None,
+                duration_seconds,
+                size_bytes: cand.size_bytes,
+                notes: String::new(),
+                tags: Vec::new(),
+                transcript_status: "none".into(),
+                transcript_model: None,
+                created_at: cand.created_at,
+                chunk_count: 0,
+                marker_count: 0,
+                chunks: Vec::new(),
+            };
+            let _ = self.upsert_recording(&rec);
         }
 
         Ok(())
@@ -672,6 +777,8 @@ impl DatabaseService {
 
         if let Some(r) = rec {
             remove_file_retry(&r.file_path);
+            let main_srt = Path::new(&r.file_path).with_extension("srt");
+            remove_file_retry(&main_srt.to_string_lossy());
             if let Some(ap) = r.audio_path {
                 remove_file_retry(&ap);
             }
@@ -684,10 +791,21 @@ impl DatabaseService {
         }
         for c in chunks {
             remove_file_retry(&c.file_path);
+            let chunk_srt = Path::new(&c.file_path).with_extension("srt");
+            remove_file_retry(&chunk_srt.to_string_lossy());
         }
         let undo_bak = self.paths.temp_dir.join(format!("{recording_id}.undo.bak"));
         if undo_bak.exists() {
             remove_file_retry(&undo_bak.to_string_lossy());
+        }
+        let wave_cache = self
+            .paths
+            .data_root
+            .join("cache")
+            .join("waveforms")
+            .join(format!("{recording_id}.json"));
+        if wave_cache.exists() {
+            remove_file_retry(&wave_cache.to_string_lossy());
         }
         Ok(())
     }
@@ -1126,6 +1244,37 @@ fn path_is_inside_root(file_path: &Path, root_dir: &Path) -> bool {
     f.starts_with(&prefix)
 }
 
+fn should_ignore_subdir_name(name: &str) -> bool {
+    let low = name.to_lowercase();
+    name.starts_with('.')
+        || name.starts_with('_')
+        || matches!(low.as_str(), "chunks" | "temp" | "models" | "diarization" | "tracks")
+}
+
+fn is_ignored_media_filename(low_name: &str) -> bool {
+    low_name.ends_with(".undo.bak")
+        || low_name.ends_with("_mic.wav")
+        || low_name.ends_with("_sys.wav")
+        || low_name.ends_with("_audio.wav")
+}
+
+fn collect_media_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !should_ignore_subdir_name(&name) {
+                collect_media_files_recursive(&p, out);
+            }
+        } else if p.is_file() {
+            out.push(p);
+        }
+    }
+}
+
 fn read_immediate_subdir_names_lower(root_dir: &Path) -> HashSet<String> {
     let mut set = HashSet::new();
     if let Ok(entries) = std::fs::read_dir(root_dir) {
@@ -1133,12 +1282,8 @@ fn read_immediate_subdir_names_lower(root_dir: &Path) -> HashSet<String> {
             let p = entry.path();
             if p.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                let low = name.to_lowercase();
-                if !name.starts_with('.')
-                    && !name.starts_with('_')
-                    && !matches!(low.as_str(), "chunks" | "temp" | "models" | "diarization" | "tracks")
-                {
-                    set.insert(low);
+                if !should_ignore_subdir_name(&name) {
+                    set.insert(name.to_lowercase());
                 }
             }
         }
@@ -1154,7 +1299,7 @@ fn is_supported_media_file(path: &Path) -> bool {
         .to_ascii_lowercase();
     matches!(
         ext.as_str(),
-        "wav" | "mp3" | "m4a" | "ogg" | "opus" | "flac" | "mp4" | "webm"
+        "wav" | "mp3" | "m4a" | "aac" | "ogg" | "opus" | "flac" | "mp4" | "webm"
     )
 }
 

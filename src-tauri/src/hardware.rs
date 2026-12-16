@@ -11,7 +11,7 @@ use crate::models::HardwareProfile;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub fn detect_hardware() -> HardwareProfile {
-    let mut sys = System::new_all();
+    let mut sys = System::new();
     sys.refresh_cpu_all();
     sys.refresh_memory();
 
@@ -87,6 +87,57 @@ pub fn detect_hardware() -> HardwareProfile {
         recommended_screen_capture,
         recommended_whisper_gpu,
         recommended_threads,
+    }
+}
+
+pub fn load_cached_or_fast_hardware(cache_path: &Path) -> (HardwareProfile, bool) {
+    if let Ok(raw) = std::fs::read_to_string(cache_path) {
+        if let Ok(cached) = serde_json::from_str::<HardwareProfile>(&raw) {
+            if cached.ffmpeg_path.is_empty() || Path::new(&cached.ffmpeg_path).exists() {
+                return (cached, true);
+            }
+        }
+    }
+
+    let logical_processors = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let physical_cores = (logical_processors / 2).max(2);
+    let ffmpeg_path = find_executable("ffmpeg.exe");
+    let has_ffmpeg = !ffmpeg_path.is_empty();
+    let has_vulkan = Path::new(r"C:\Windows\System32\vulkan-1.dll").exists();
+    let recommended_threads = (logical_processors / 2).clamp(2, 8);
+
+    let fast = HardwareProfile {
+        cpu_name: "Detectando hardware local...".to_string(),
+        physical_cores,
+        logical_processors,
+        total_ram_mb: 0,
+        gpus: Vec::new(),
+        has_intel_graphics: false,
+        has_vulkan,
+        ffmpeg_path,
+        has_ffmpeg,
+        has_qsv: false,
+        has_nvenc: false,
+        has_amf: false,
+        has_ddagrab: false,
+        has_embedded_whisper: true,
+        whisper_backend: "ONNX Runtime / Sherpa-ONNX (CPU Local)".to_string(),
+        recommended_video_encoder: "libx264".to_string(),
+        recommended_screen_capture: "gdigrab".to_string(),
+        recommended_whisper_gpu: false,
+        recommended_threads,
+    };
+    (fast, false)
+}
+
+pub fn save_hardware_cache(cache_path: &Path, hw: &HardwareProfile) {
+    if let Some(parent) = cache_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(hw) {
+        let _ = std::fs::write(cache_path, json);
     }
 }
 

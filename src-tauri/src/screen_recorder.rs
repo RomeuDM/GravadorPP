@@ -26,6 +26,10 @@ impl ScreenRecorder {
         }
     }
 
+    pub fn update_hw(&mut self, hw: HardwareProfile) {
+        self.hw = hw;
+    }
+
     pub fn start(
         &mut self,
         raw_video_path: PathBuf,

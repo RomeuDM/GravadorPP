@@ -86,7 +86,8 @@ struct ActiveRecordingMeta {
 pub struct AppState {
     pub paths: AppPaths,
     pub recordings_root: Arc<RwLock<PathBuf>>,
-    pub hw: HardwareProfile,
+    pub hw: Arc<RwLock<HardwareProfile>>,
+    pub devices_cache: Arc<RwLock<Vec<AudioDeviceItem>>>,
     pub db: Arc<DatabaseService>,
     pub asr: Arc<AsrManager>,
     audio: Mutex<AudioRecorder>,
@@ -101,6 +102,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    fn current_hw(&self) -> HardwareProfile {
+        self.hw.read().clone()
+    }
+
     fn build_status(&self) -> RecordingStatus {
         let meta = self.rec_meta.lock();
         let settings = self.db.get_settings();
@@ -149,10 +154,18 @@ impl AppState {
 }
 
 fn current_process_ram_mb() -> u64 {
+    static CACHE: std::sync::OnceLock<Mutex<(std::time::Instant, u64)>> = std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new((std::time::Instant::now(), 0)));
+    let mut guard = lock.lock();
+    if guard.0.elapsed() < Duration::from_secs(5) {
+        return guard.1;
+    }
     let mut sys = System::new();
     let pid = Pid::from_u32(std::process::id());
     sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-    sys.process(pid).map(|p| p.memory() / (1024 * 1024)).unwrap_or(0)
+    let mb = sys.process(pid).map(|p| p.memory() / (1024 * 1024)).unwrap_or(guard.1);
+    *guard = (std::time::Instant::now(), mb);
+    mb
 }
 
 fn current_recordings_root(state: &AppState) -> PathBuf {
@@ -289,11 +302,18 @@ fn job_key(recording_id: &str, chunk_id: Option<&str>) -> String {
     }
 }
 
-fn build_init_state_sync(app: &AppHandle, state: &AppState) -> Result<InitStateResponse, String> {
+fn build_init_state_sync(
+    app: &AppHandle,
+    state: &AppState,
+    sync_disk: bool,
+) -> Result<InitStateResponse, String> {
     let root = current_recordings_root(state);
-    let _ = state
-        .db
-        .sync_storage_folder(&state.hw, &root, active_recording_id(state).as_deref());
+    if sync_disk {
+        let hw = state.current_hw();
+        let _ = state
+            .db
+            .sync_storage_folder(&hw, &root, active_recording_id(state).as_deref());
+    }
     let folders = state
         .db
         .list_folders_for_root(Some(&root))
@@ -302,12 +322,19 @@ fn build_init_state_sync(app: &AppHandle, state: &AppState) -> Result<InitStateR
         .db
         .search_recordings_for_root(None, None, Some(&root))
         .map_err(|e| e.to_string())?;
+    let devices = if sync_disk {
+        let fresh = AudioRecorder::list_devices();
+        *state.devices_cache.write() = fresh.clone();
+        fresh
+    } else {
+        state.devices_cache.read().clone()
+    };
     Ok(InitStateResponse {
         status: state.build_status(),
         whisper_engine: combined_engine_status(state),
-        hardware: state.hw.clone(),
+        hardware: state.current_hw(),
         settings: state.db.get_settings(),
-        devices: AudioRecorder::list_devices(),
+        devices,
         monitors: enumerate_monitors(app),
         folders,
         models: model_manager::catalog_models(&state.paths),
@@ -318,7 +345,7 @@ fn build_init_state_sync(app: &AppHandle, state: &AppState) -> Result<InitStateR
 
 #[tauri::command]
 fn get_init_state(app: AppHandle, state: State<Arc<AppState>>) -> Result<InitStateResponse, String> {
-    build_init_state_sync(&app, &state)
+    build_init_state_sync(&app, &state, false)
 }
 
 #[tauri::command]
@@ -327,8 +354,10 @@ fn list_monitors(app: AppHandle) -> Vec<MonitorInfo> {
 }
 
 #[tauri::command]
-fn list_devices() -> Vec<AudioDeviceItem> {
-    AudioRecorder::list_devices()
+fn list_devices(state: State<Arc<AppState>>) -> Vec<AudioDeviceItem> {
+    let fresh = AudioRecorder::list_devices();
+    *state.devices_cache.write() = fresh.clone();
+    fresh
 }
 
 fn derive_mode(mic: bool, sys: bool, screen: bool) -> String {
@@ -636,7 +665,7 @@ async fn stop_recording_impl(
 
     if has_rt {
         let full_text = build_full_text_from_segments(&rt_segments);
-        let _ = state.db.save_transcript(&TranscriptRecord {
+        let tr_record = TranscriptRecord {
             id: format!("tr-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
             recording_id: rec.id.clone(),
             chunk_id: None,
@@ -645,7 +674,10 @@ async fn stop_recording_impl(
             full_text,
             segments: rt_segments,
             created_at: chrono::Utc::now().timestamp_millis(),
-        });
+        };
+        if state.db.save_transcript(&tr_record).is_ok() {
+            write_sidecar_subtitle(Path::new(&rec.file_path), &tr_record);
+        }
     }
 
     {
@@ -918,9 +950,10 @@ fn list_recordings(
     folder_id: Option<String>,
 ) -> Result<Vec<RecordingItem>, String> {
     let root = current_recordings_root(&state);
+    let hw = state.current_hw();
     let _ = state
         .db
-        .sync_storage_folder(&state.hw, &root, active_recording_id(&state).as_deref());
+        .sync_storage_folder(&hw, &root, active_recording_id(&state).as_deref());
     state
         .db
         .search_recordings_for_root(query.as_deref(), folder_id.as_deref(), Some(&root))
@@ -930,9 +963,10 @@ fn list_recordings(
 #[tauri::command]
 fn list_folders(state: State<Arc<AppState>>) -> Result<Vec<FolderItem>, String> {
     let root = current_recordings_root(&state);
+    let hw = state.current_hw();
     let _ = state
         .db
-        .sync_storage_folder(&state.hw, &root, active_recording_id(&state).as_deref());
+        .sync_storage_folder(&hw, &root, active_recording_id(&state).as_deref());
     state
         .db
         .list_folders_for_root(Some(&root))
@@ -963,7 +997,7 @@ async fn select_recordings_root_dir(
     state.db.save_settings(&settings).map_err(|e| e.to_string())?;
     *state.recordings_root.write() = dir;
 
-    let init = build_init_state_sync(&app, &state)?;
+    let init = build_init_state_sync(&app, &state, true)?;
     let _ = app.emit("settings_updated", &settings);
     let _ = app.emit("recordings_changed", ());
     Ok(Some(init))
@@ -979,7 +1013,7 @@ fn reset_recordings_root_dir(
     state.db.save_settings(&settings).map_err(|e| e.to_string())?;
     *state.recordings_root.write() = state.paths.recordings_dir.clone();
 
-    let init = build_init_state_sync(&app, &state)?;
+    let init = build_init_state_sync(&app, &state, true)?;
     let _ = app.emit("settings_updated", &settings);
     let _ = app.emit("recordings_changed", ());
     Ok(init)
@@ -1044,6 +1078,14 @@ fn update_recording(
             let old_path = PathBuf::from(&rec.file_path);
             if old_path.exists() {
                 let moved = move_file_across_dirs(&old_path, &target_dir).map_err(|e| e.to_string())?;
+                let old_srt = sidecar_srt_path(&old_path);
+                if old_srt.exists() {
+                    let new_srt = sidecar_srt_path(&moved);
+                    if std::fs::rename(&old_srt, &new_srt).is_err() {
+                        let _ = std::fs::copy(&old_srt, &new_srt);
+                        let _ = std::fs::remove_file(&old_srt);
+                    }
+                }
                 rec.file_path = moved.to_string_lossy().to_string();
                 rec.relative_media_url = state.paths.to_relative_media_url(&moved);
             }
@@ -1144,6 +1186,31 @@ fn delete_folder(state: State<Arc<AppState>>, folder_id: String) -> Result<Vec<F
         .map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedWaveform {
+    size_bytes: u64,
+    mtime_ms: u128,
+    duration_seconds: f64,
+    peaks: Vec<f32>,
+}
+
+fn file_size_and_mtime_ms(path: &Path) -> (u64, u128) {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let size = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            (size, mtime)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
 #[tauri::command]
 async fn get_waveform(
     state: State<'_, Arc<AppState>>,
@@ -1160,14 +1227,48 @@ async fn get_waveform(
         .filter(|p| Path::new(p).exists())
         .unwrap_or(rec.file_path);
 
-    let hw = state.hw.clone();
+    let cache_dir = state.paths.data_root.join("cache").join("waveforms");
+    let cache_file = cache_dir.join(format!("{recording_id}.json"));
+    let (size_bytes, mtime_ms) = file_size_and_mtime_ms(Path::new(&target));
+
+    if size_bytes > 0 {
+        if let Ok(raw) = std::fs::read_to_string(&cache_file) {
+            if let Ok(cached) = serde_json::from_str::<CachedWaveform>(&raw) {
+                if cached.size_bytes == size_bytes
+                    && cached.mtime_ms == mtime_ms
+                    && !cached.peaks.is_empty()
+                {
+                    return Ok(serde_json::json!({
+                        "peaks": cached.peaks,
+                        "durationSeconds": cached.duration_seconds
+                    }));
+                }
+            }
+        }
+    }
+
+    let hw = state.current_hw();
     let tmp = state.paths.temp_dir.clone();
+    let target_clone = target.clone();
     let (peaks, dur) = tokio::task::spawn_blocking(move || {
-        audio_editor::compute_waveform_peaks(&hw, Path::new(&target), &tmp, 420)
+        audio_editor::compute_waveform_peaks(&hw, Path::new(&target_clone), &tmp, 420)
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())?;
+
+    if !peaks.is_empty() {
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let entry = CachedWaveform {
+            size_bytes,
+            mtime_ms,
+            duration_seconds: dur,
+            peaks: peaks.clone(),
+        };
+        if let Ok(json) = serde_json::to_string(&entry) {
+            let _ = std::fs::write(&cache_file, json);
+        }
+    }
 
     Ok(serde_json::json!({ "peaks": peaks, "durationSeconds": dur }))
 }
@@ -1199,7 +1300,7 @@ async fn cut_chunk(
 
     let chunk_id = format!("chk-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
     let out_path = state.paths.chunks_dir.join(format!("{chunk_id}.{fmt}"));
-    let hw = state.hw.clone();
+    let hw = state.current_hw();
     let out_clone = out_path.clone();
     let fmt_clone = fmt.clone();
 
@@ -1251,7 +1352,7 @@ async fn preview_auto_chunks(
 
     let min_sil = min_silence_seconds.unwrap_or(2.5);
     let min_chk = min_chunk_seconds.unwrap_or(8.0);
-    let hw = state.hw.clone();
+    let hw = state.current_hw();
     let tmp_dir = state.paths.temp_dir.clone();
 
     let intervals = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(f64, f64)>> {
@@ -1334,7 +1435,7 @@ async fn apply_auto_chunks(
         }
         let chunk_id = format!("chk-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let out_path = state.paths.chunks_dir.join(format!("{chunk_id}.wav"));
-        let hw = state.hw.clone();
+        let hw = state.current_hw();
         let src_i = src.clone();
         let out_c = out_path.clone();
         let s = iv.start_seconds;
@@ -1424,7 +1525,7 @@ async fn split_by_markers(
         }
         let chunk_id = format!("chk-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let out_path = state.paths.chunks_dir.join(format!("{chunk_id}.wav"));
-        let hw = state.hw.clone();
+        let hw = state.current_hw();
         let src_i = src.clone();
         let out_c = out_path.clone();
 
@@ -1704,6 +1805,11 @@ fn rename_speaker(
         .db
         .rename_speaker(&recording_id, &old_name, &new_name)
         .map_err(|e| e.to_string())?;
+    if let Some(ref updated_tr) = res {
+        if let Ok(Some(rec)) = state.db.get_recording(&recording_id) {
+            write_sidecar_subtitle(Path::new(&rec.file_path), updated_tr);
+        }
+    }
     let _ = app.emit("recordings_changed", ());
     Ok(res)
 }
@@ -1726,27 +1832,7 @@ fn export_transcript(
         .ok_or_else(|| "Esta gravação ainda não possui transcrição.".to_string())?;
 
     let content = match format.to_ascii_lowercase().as_str() {
-        "srt" => tr
-            .segments
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let prefix = s
-                    .speaker
-                    .as_ref()
-                    .map(|sp| format!("[{sp}] "))
-                    .unwrap_or_default();
-                format!(
-                    "{}\n{} --> {}\n{}{}",
-                    i + 1,
-                    fmt_srt(s.start),
-                    fmt_srt(s.end),
-                    prefix,
-                    s.text
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n"),
+        "srt" => format_transcript_srt(&tr),
         "md" => {
             let body = tr
                 .segments
@@ -1808,6 +1894,17 @@ fn update_settings(
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
     state.db.save_settings(&settings).map_err(|e| e.to_string())?;
+    let next_root = settings
+        .recordings_root_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| state.paths.recordings_dir.clone());
+    let root_changed = *state.recordings_root.read() != next_root;
+    if root_changed {
+        *state.recordings_root.write() = next_root;
+    }
     {
         let audio = state.audio.lock();
         audio.set_realtime_enabled(settings.realtime_transcription_enabled);
@@ -1815,6 +1912,9 @@ fn update_settings(
     }
     state.broadcast_status(&app);
     let _ = app.emit("settings_updated", &settings);
+    if root_changed {
+        let _ = app.emit("recordings_changed", ());
+    }
     Ok(settings)
 }
 
@@ -1906,8 +2006,9 @@ fn apply_recording_edit_sync(
 
     backup_recording_for_undo(&state.paths, &rec)?;
 
+    let hw = state.current_hw();
     replace_file_preserving_path(
-        &state.hw,
+        &hw,
         &state.paths.temp_dir,
         Path::new(&rec.file_path),
         start_seconds,
@@ -1918,7 +2019,7 @@ fn apply_recording_edit_sync(
     if let Some(ref ap) = rec.audio_path {
         if ap != &rec.file_path {
             let _ = replace_file_preserving_path(
-                &state.hw,
+                &hw,
                 &state.paths.temp_dir,
                 Path::new(ap),
                 start_seconds,
@@ -1929,7 +2030,7 @@ fn apply_recording_edit_sync(
     }
     if let Some(ref mp) = rec.mic_track_path {
         let _ = replace_file_preserving_path(
-            &state.hw,
+            &hw,
             &state.paths.temp_dir,
             Path::new(mp),
             start_seconds,
@@ -1939,7 +2040,7 @@ fn apply_recording_edit_sync(
     }
     if let Some(ref sp) = rec.sys_track_path {
         let _ = replace_file_preserving_path(
-            &state.hw,
+            &hw,
             &state.paths.temp_dir,
             Path::new(sp),
             start_seconds,
@@ -1954,7 +2055,7 @@ fn apply_recording_edit_sync(
         .filter(|p| Path::new(p).exists())
         .unwrap_or(&rec.file_path);
     rec.duration_seconds =
-        audio_editor::media_duration_seconds(&state.hw, Path::new(dur_src), &state.paths.temp_dir);
+        audio_editor::media_duration_seconds(&hw, Path::new(dur_src), &state.paths.temp_dir);
     rec.size_bytes = std::fs::metadata(&rec.file_path).map(|m| m.len()).unwrap_or(0);
     state.db.upsert_recording(&rec)?;
     Ok(rec)
@@ -2019,8 +2120,9 @@ async fn trim_silence_edges(
             .as_deref()
             .filter(|p| Path::new(p).exists())
             .unwrap_or(&rec_curr.file_path);
+        let hw = st.current_hw();
         let bounds = audio_editor::detect_non_silence_bounds(
-            &st.hw,
+            &hw,
             Path::new(src),
             &st.paths.temp_dir,
             thr,
@@ -2087,8 +2189,9 @@ async fn undo_last_edit(
             .as_deref()
             .filter(|p| Path::new(p).exists())
             .unwrap_or(&rec.file_path);
+        let hw = st.current_hw();
         rec.duration_seconds =
-            audio_editor::media_duration_seconds(&st.hw, Path::new(dur_src), &st.paths.temp_dir);
+            audio_editor::media_duration_seconds(&hw, Path::new(dur_src), &st.paths.temp_dir);
         rec.size_bytes = std::fs::metadata(&rec.file_path).map(|m| m.len()).unwrap_or(0);
         st.db.upsert_recording(&rec)?;
         Ok(rec)
@@ -2148,7 +2251,7 @@ async fn export_media_file(
         format!("{clean_name}.{target_fmt}")
     };
 
-    let hw = state.hw.clone();
+    let hw = state.current_hw();
     let res = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
         let Some(dest) = rfd::FileDialog::new()
             .set_file_name(&default_file)
@@ -2232,6 +2335,60 @@ fn fmt_srt(sec: f64) -> String {
     format!("{h:02}:{m:02}:{s:02},{ms:03}")
 }
 
+pub(crate) fn sidecar_srt_path(media_path: &Path) -> PathBuf {
+    media_path.with_extension("srt")
+}
+
+pub(crate) fn format_transcript_srt(tr: &TranscriptRecord) -> String {
+    if !tr.segments.is_empty() {
+        return tr
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let prefix = s
+                    .speaker
+                    .as_ref()
+                    .map(|sp| format!("[{sp}] "))
+                    .unwrap_or_default();
+                let end = if s.end > s.start { s.end } else { s.start + 1.0 };
+                format!(
+                    "{}\n{} --> {}\n{}{}",
+                    i + 1,
+                    fmt_srt(s.start),
+                    fmt_srt(end),
+                    prefix,
+                    s.text.trim()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+    let trimmed = tr.full_text.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("1\n00:00:00,000 --> 00:00:05,000\n{trimmed}")
+    }
+}
+
+pub(crate) fn write_sidecar_subtitle(media_path: &Path, tr: &TranscriptRecord) {
+    if media_path.as_os_str().is_empty() {
+        return;
+    }
+    let Some(parent) = media_path.parent() else {
+        return;
+    };
+    if !parent.exists() {
+        return;
+    }
+    let content = format_transcript_srt(tr);
+    if content.trim().is_empty() {
+        return;
+    }
+    let _ = std::fs::write(sidecar_srt_path(media_path), content);
+}
+
 fn fmt_clock(sec: f64) -> String {
     let s_tot = sec.max(0.0) as u64;
     let h = s_tot / 3600;
@@ -2254,11 +2411,12 @@ async fn run_asr_for_file(
     cancel: Arc<AtomicBool>,
     on_progress: ProgressCallback,
 ) -> anyhow::Result<Vec<TranscriptSegment>> {
+    let hw = state.current_hw();
     state
         .asr
         .transcribe_file(
             &state.paths,
-            &state.hw,
+            &hw,
             &model.id,
             input_path,
             language,
@@ -2420,9 +2578,10 @@ async fn process_offline_job(
 
             if diar_status.is_installed && !sys_segs.is_empty() {
                 emit_progress(92, "diarization", "Separando locutores (Sherpa-ONNX)...".into());
+                let hw = state.current_hw();
                 match diarization::run_diarization_with_control(
                     &state.paths,
-                    &state.hw,
+                    &hw,
                     &sys_p,
                     &asr_opts.preprocess,
                     settings.diarization_threshold,
@@ -2479,9 +2638,10 @@ async fn process_offline_job(
 
             if job.separate_speakers && diar_status.is_installed && !segs.is_empty() {
                 emit_progress(90, "diarization", "Separando locutores (Sherpa-ONNX)...".into());
+                let hw = state.current_hw();
                 match diarization::run_diarization_with_control(
                     &state.paths,
-                    &state.hw,
+                    &hw,
                     Path::new(&main_input),
                     &asr_opts.preprocess,
                     settings.diarization_threshold,
@@ -2524,7 +2684,7 @@ async fn process_offline_job(
     }
 
     let full_text = build_full_text_from_segments(&segments);
-    state.db.save_transcript(&TranscriptRecord {
+    let tr_record = TranscriptRecord {
         id: format!("tr-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
         recording_id: job.recording_id.clone(),
         chunk_id: job.chunk_id.clone(),
@@ -2533,7 +2693,20 @@ async fn process_offline_job(
         full_text,
         segments,
         created_at: chrono::Utc::now().timestamp_millis(),
-    })?;
+    };
+    state.db.save_transcript(&tr_record)?;
+
+    if let Some(cid) = &job.chunk_id {
+        if let Ok(Some(chunk)) = state
+            .db
+            .list_chunks(&job.recording_id)
+            .map(|v| v.into_iter().find(|c| &c.id == cid))
+        {
+            write_sidecar_subtitle(Path::new(&chunk.file_path), &tr_record);
+        }
+    } else if let Ok(Some(rec)) = state.db.get_recording(&job.recording_id) {
+        write_sidecar_subtitle(Path::new(&rec.file_path), &tr_record);
+    }
 
     let _ = app.emit("whisper_engine_status", combined_engine_status(state));
     let _ = app.emit(
@@ -2701,7 +2874,10 @@ pub fn run() {
 
     let paths = AppPaths::new();
     paths.ensure_dirs().expect("Falha ao criar diretórios locais");
-    let hw = hardware::detect_hardware();
+    let hw_cache_path = paths.data_root.join("hardware_cache.json");
+    let (initial_hw, hw_from_cache) = hardware::load_cached_or_fast_hardware(&hw_cache_path);
+    let hw_lock = Arc::new(RwLock::new(initial_hw.clone()));
+    let devices_cache = Arc::new(RwLock::new(Vec::new()));
     let db = Arc::new(DatabaseService::new(paths.clone()).expect("Falha ao abrir SQLite"));
     let initial_settings = db.get_settings();
     let initial_root = initial_settings
@@ -2712,7 +2888,7 @@ pub fn run() {
         .unwrap_or_else(|| paths.recordings_dir.clone());
     let _ = std::fs::create_dir_all(&initial_root);
     let recordings_root = Arc::new(RwLock::new(initial_root));
-    let asr = Arc::new(AsrManager::new(hw.clone()));
+    let asr = Arc::new(AsrManager::new(initial_hw.clone()));
 
     let media_port = tauri::async_runtime::block_on(media_server::start_media_server(
         paths.data_root.clone(),
@@ -2727,11 +2903,12 @@ pub fn run() {
     let state = Arc::new(AppState {
         paths,
         recordings_root,
-        hw: hw.clone(),
+        hw: hw_lock,
+        devices_cache,
         db,
         asr,
         audio: Mutex::new(AudioRecorder::new()),
-        screen: Mutex::new(ScreenRecorder::new(hw)),
+        screen: Mutex::new(ScreenRecorder::new(initial_hw)),
         media_base_url,
         rec_meta: Mutex::new(ActiveRecordingMeta {
             state: "idle".into(),
@@ -2788,6 +2965,51 @@ pub fn run() {
 
             let _ = setup_tray(&handle, &state_setup);
             setup_hotkeys(&handle, &state_setup);
+
+            // Inicialização pesada em background após a janela aparecer (cold-start instantâneo)
+            let st_boot = state_setup.clone();
+            let app_boot = handle.clone();
+            let hw_cache_boot = hw_cache_path.clone();
+            tauri::async_runtime::spawn(async move {
+                let st_devs = st_boot.clone();
+                let app_devs = app_boot.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let devices = AudioRecorder::list_devices();
+                    *st_devs.devices_cache.write() = devices.clone();
+                    let _ = app_devs.emit("devices_updated", &devices);
+
+                    let root = current_recordings_root(&st_devs);
+                    let hw_snap = st_devs.current_hw();
+                    if st_devs
+                        .db
+                        .sync_storage_folder(
+                            &hw_snap,
+                            &root,
+                            active_recording_id(&st_devs).as_deref(),
+                        )
+                        .is_ok()
+                    {
+                        let _ = app_devs.emit("recordings_changed", ());
+                    }
+                })
+                .await;
+
+                if !hw_from_cache {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                let st_hw = st_boot.clone();
+                let app_hw = app_boot.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let fresh_hw = hardware::detect_hardware();
+                    hardware::save_hardware_cache(&hw_cache_boot, &fresh_hw);
+                    *st_hw.hw.write() = fresh_hw.clone();
+                    st_hw.screen.lock().update_hw(fresh_hw.clone());
+                    let _ = app_hw.emit("hardware_updated", &fresh_hw);
+                })
+                .await;
+            });
 
             // Worker offline
             let st_off = state_setup.clone();

@@ -42,3 +42,9 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "l
 rustfft = "6.4"
 urlencoding = "2.1"
 libloading = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

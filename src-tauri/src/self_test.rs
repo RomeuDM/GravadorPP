@@ -1,5 +1,8 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
+
+use parking_lot::RwLock;
 
 use crate::asr_registry::{self, AsrRunOptions};
 use crate::asr_utils;
@@ -10,6 +13,7 @@ use crate::cohere_engine;
 use crate::database::DatabaseService;
 use crate::diarization;
 use crate::hardware::detect_hardware;
+use crate::media_server;
 use crate::model_manager;
 use crate::models::{AppSettings, RecordingItem, TranscriptRecord, TranscriptSegment};
 use crate::paths::AppPaths;
@@ -154,6 +158,79 @@ pub fn run_self_test() -> anyhow::Result<()> {
             anyhow::bail!("sync_storage_folder não refletiu subpasta Podcast + Geral como esperado.");
         }
 
+        // Teste 3d-bis: mover áudio da pasta padrão para pasta externa fora de data_root + servir via HTTP
+        let ext_suffix = &uuid::Uuid::new_v4().simple().to_string()[..6];
+        let ext_root = std::env::temp_dir().join(format!("GravadorPP_v2_ExtRoot_{ext_suffix}"));
+        let forbidden_path = std::env::temp_dir().join(format!("GravadorPP_v2_Forbidden_{ext_suffix}.wav"));
+        std::fs::create_dir_all(&ext_root)?;
+        struct TempCleanup(std::path::PathBuf, std::path::PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+                let _ = std::fs::remove_file(&self.1);
+            }
+        }
+        let _ext_guard = TempCleanup(ext_root.clone(), forbidden_path.clone());
+
+        let moved_wav = ext_root.join("sample.wav");
+        if std::fs::rename(&wav_path, &moved_wav).is_err() {
+            std::fs::copy(&wav_path, &moved_wav)?;
+            std::fs::remove_file(&wav_path)?;
+        }
+        std::fs::copy(&moved_wav, &forbidden_path)?;
+
+        db.sync_storage_folder(&hw, &ext_root, None)?;
+        let moved_rec = db
+            .get_recording(&rec.id)?
+            .ok_or_else(|| anyhow::anyhow!("Gravação {} foi perdida ao mover para nova pasta!", rec.id))?;
+        if moved_rec.title != rec.title {
+            anyhow::bail!("Título não preservado após mover: {}", moved_rec.title);
+        }
+        if db.get_transcript(&rec.id, None)?.is_none() {
+            anyhow::bail!("Transcrição não preservada após mover para pasta externa.");
+        }
+        if !moved_rec.relative_media_url.starts_with("/local-file?p=") {
+            anyhow::bail!(
+                "relative_media_url inesperado fora de data_root: {}",
+                moved_rec.relative_media_url
+            );
+        }
+
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(async {
+            let port = media_server::start_media_server(
+                paths.data_root.clone(),
+                Arc::new(RwLock::new(ext_root.clone())),
+            )
+            .await?;
+
+            let play_url = format!("http://127.0.0.1:{port}{}&v=12345", moved_rec.relative_media_url);
+            let resp = reqwest::get(&play_url).await?;
+            if resp.status() != reqwest::StatusCode::OK {
+                anyhow::bail!("Media server retornou {} para {}", resp.status(), play_url);
+            }
+            let body = resp.bytes().await?;
+            if body.len() as u64 != moved_rec.size_bytes {
+                anyhow::bail!(
+                    "Tamanho do áudio servido ({}) difere de size_bytes ({})",
+                    body.len(),
+                    moved_rec.size_bytes
+                );
+            }
+
+            let forb_raw = forbidden_path.to_string_lossy();
+            let encoded_forb = urlencoding::encode(&forb_raw);
+            let forb_url = format!("http://127.0.0.1:{port}/local-file?p={encoded_forb}");
+            let forb_resp = reqwest::get(&forb_url).await?;
+            if forb_resp.status() != reqwest::StatusCode::FORBIDDEN {
+                anyhow::bail!(
+                    "Esperava 403 Forbidden fora das pastas autorizadas, obteve {}",
+                    forb_resp.status()
+                );
+            }
+            anyhow::Ok(())
+        })?;
+
         let test_pcm = vec![0.05f32; 16_000];
         let (mel, mel_frames) = cohere_engine::compute_cohere_mel_128(&test_pcm);
         if mel_frames != 100 || mel.len() != 128 * mel_frames || mel.iter().any(|v| v.is_nan()) {
@@ -255,6 +332,39 @@ pub fn run_self_test() -> anyhow::Result<()> {
             || segs_test[1].speaker.as_deref() != Some("Falante 2")
         {
             anyhow::bail!("assign_speakers_to_segments falhou: {segs_test:?}");
+        }
+
+        // 3f. Hardware cache rápido + geração de legenda .srt sidecar ao lado do áudio
+        let hw_cache_file = paths.data_root.join("hw_test_cache.json");
+        let (fast_hw, from_cache_before) = crate::hardware::load_cached_or_fast_hardware(&hw_cache_file);
+        if from_cache_before || fast_hw.logical_processors == 0 {
+            anyhow::bail!("load_cached_or_fast_hardware inicial inesperado: cached={from_cache_before}");
+        }
+        crate::hardware::save_hardware_cache(&hw_cache_file, &hw);
+        let (cached_hw, from_cache_after) = crate::hardware::load_cached_or_fast_hardware(&hw_cache_file);
+        if !from_cache_after || cached_hw.cpu_name != hw.cpu_name {
+            anyhow::bail!("save_hardware_cache / reload falhou: cached={from_cache_after}");
+        }
+
+        let srt_rec = TranscriptRecord {
+            id: "tr-srt-test".into(),
+            recording_id: rec.id.clone(),
+            chunk_id: None,
+            model_id: "parakeet-tdt-0.6b-v3-int8".into(),
+            language: "pt".into(),
+            full_text: "Oi Tudo bem".into(),
+            segments: segs_test.clone(),
+            created_at: 1_700_000_000_000,
+        };
+        crate::write_sidecar_subtitle(&moved_wav, &srt_rec);
+        let sidecar_srt = crate::sidecar_srt_path(&moved_wav);
+        let srt_body = std::fs::read_to_string(&sidecar_srt)
+            .map_err(|e| anyhow::anyhow!("Falha ao ler legenda .srt sidecar: {e}"))?;
+        if !srt_body.contains("00:00:00,700 --> 00:00:03,900")
+            || !srt_body.contains("[Falante 1] Oi")
+            || !srt_body.contains("[Falante 2] Tudo bem")
+        {
+            anyhow::bail!("Conteúdo da legenda .srt sidecar inválido:\n{srt_body}");
         }
 
         // Probe opcional da Sherpa C-API no ambiente do usuário + inferência ao vivo do Nemotron 3.5 (se instalado)

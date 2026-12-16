@@ -30,10 +30,21 @@ class TauriBridge {
 
 export const bridge = new TauriBridge();
 
-export function resolveMediaUrl(baseUrl: string, relUrl?: string | null): string {
+export function resolveMediaUrl(
+  baseUrl: string,
+  relUrl?: string | null,
+  cacheBust?: number | string
+): string {
   if (!relUrl) return '';
-  if (relUrl.startsWith('http://') || relUrl.startsWith('https://')) return relUrl;
-  return `${baseUrl}${relUrl.startsWith('/') ? '' : '/'}${relUrl}`;
+  const base =
+    relUrl.startsWith('http://') || relUrl.startsWith('https://')
+      ? relUrl
+      : `${baseUrl}${relUrl.startsWith('/') ? '' : '/'}${relUrl}`;
+  if (cacheBust === undefined || cacheBust === null || cacheBust === '') {
+    return base;
+  }
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}v=${encodeURIComponent(String(cacheBust))}`;
 }
 
 export function formatDuration(seconds: number): string {

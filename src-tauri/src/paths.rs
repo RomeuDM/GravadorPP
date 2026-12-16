@@ -44,8 +44,18 @@ impl AppPaths {
 
     pub fn to_relative_media_url(&self, full_path: &Path) -> String {
         if let Ok(rel) = full_path.strip_prefix(&self.data_root) {
-            let s = rel.to_string_lossy().replace('\\', "/");
-            return format!("/{s}");
+            let encoded_parts: Vec<String> = rel
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(seg) => {
+                        Some(urlencoding::encode(&seg.to_string_lossy()).into_owned())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if !encoded_parts.is_empty() {
+                return format!("/{}", encoded_parts.join("/"));
+            }
         }
         let raw = full_path.to_string_lossy();
         let encoded = urlencoding::encode(&raw);
