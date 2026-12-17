@@ -2,6 +2,8 @@
 
 Gravador **100% local e open-source** em **Rust + Tauri v2**, com motores de transcrição local **ONNX Runtime + Sherpa-ONNX C-API** (**NVIDIA Nemotron 3.5 Streaming**, **Parakeet TDT/Ultra** e **Cohere Transcribe 2.0**) rodando diretamente dentro do processo principal (`GravadorPP.exe`), sem processos extras de servidor e sem precisar abrir o PowerShell.
 
+> **Download (Windows 10/11 x64):** baixe a versão mais recente na página de [**Releases**](https://github.com/RomeuDM/GravadorPP/releases/latest) (`GravadorPP_..._x64-setup.exe` — instala no seu usuário sem precisar de Admin e já possui atualização automática).
+
 ---
 
 ## Como usar (sem PowerShell)
