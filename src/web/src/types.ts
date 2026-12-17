@@ -235,3 +235,19 @@ export interface InitState {
   diarization: DiarizationStatus;
   recordings: RecordingItem[];
 }
+
+export interface AppUpdateInfo {
+  available: boolean;
+  currentVersion: string;
+  latestVersion?: string | null;
+  notes?: string | null;
+  isPortable: boolean;
+  downloadPageUrl: string;
+}
+
+export interface AppUpdateProgress {
+  stage: 'downloading' | 'installing';
+  downloaded?: number;
+  total?: number;
+  percent: number;
+}

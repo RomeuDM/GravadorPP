@@ -28,6 +28,10 @@ foreach ($dll in @("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll
 }
 
 Write-Host "=== [2/4] Compilando GravadorPP.exe + Instalador NSIS (Tauri v2) ===" -ForegroundColor Cyan
+$DefaultKeyPath = Join-Path $env:USERPROFILE ".tauri\gravadorpp.key"
+if (-not $env:TAURI_SIGNING_PRIVATE_KEY -and (Test-Path $DefaultKeyPath)) {
+    $env:TAURI_SIGNING_PRIVATE_KEY = $DefaultKeyPath
+}
 Push-Location $Root
 try {
     & (Join-Path $Root "src\web\node_modules\.bin\tauri.cmd") build --bundles nsis
@@ -51,6 +55,9 @@ Copy-Item "$ResDir\*.dll" $AppDir -Force
 $NsisOut = Get-ChildItem (Join-Path $RelDir "bundle\nsis\*.exe") | Select-Object -First 1
 if ($NsisOut) {
     Copy-Item $NsisOut.FullName (Join-Path $InstDir $NsisOut.Name) -Force
+}
+Get-ChildItem (Join-Path $RelDir "bundle\nsis\*.sig") -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $InstDir $_.Name) -Force
 }
 
 Write-Host "=== [4/4] Atualizando atalho GravadorPP.lnk na raiz ===" -ForegroundColor Cyan

@@ -22,6 +22,8 @@ import {
 } from 'lucide-react';
 import {
   AppSettings,
+  AppUpdateInfo,
+  AppUpdateProgress,
   AudioDeviceItem,
   ChunkItem,
   ChunkPreview,
@@ -183,6 +185,10 @@ export default function App() {
   const [modelActionPending, setModelActionPending] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; undoRecId?: string } | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<AppUpdateProgress | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
 
   function showToast(msg: string, undoRecId?: string) {
     setToast({ msg, undoRecId });
@@ -316,6 +322,15 @@ export default function App() {
           }
         }
       ),
+      bridge.on('app_update_available', (info: AppUpdateInfo) => {
+        if (info?.available) {
+          setUpdateInfo(info);
+          setUpdateDismissed(false);
+        }
+      }),
+      bridge.on('app_update_progress', (prog: AppUpdateProgress) => {
+        setUpdateProgress(prog);
+      }),
     ];
 
     return () => unsubs.forEach((u) => u());
@@ -736,6 +751,22 @@ export default function App() {
     showToast(`${createdLen} recortes criados.`);
   }
 
+  async function handleInstallUpdate() {
+    if (!updateInfo?.available) return;
+    if (updateInfo.isPortable) {
+      await bridge.call('open_releases_page').catch(() => {});
+      return;
+    }
+    setUpdateBusy(true);
+    try {
+      await bridge.call('install_app_update');
+    } catch (err: any) {
+      setErrorBanner(String(err));
+      setUpdateBusy(false);
+      setUpdateProgress(null);
+    }
+  }
+
   const hasRealtimeModel = useMemo(
     () => Boolean(init?.models.some((m) => m.supportsRealtime && m.isDownloaded)),
     [init?.models]
@@ -850,6 +881,45 @@ export default function App() {
           <button onClick={() => setErrorBanner(null)} className="underline cursor-pointer">
             Fechar
           </button>
+        </div>
+      )}
+
+      {updateInfo?.available && !updateDismissed && (
+        <div className="bg-indigo-500/15 border-b border-indigo-500/30 px-4 py-1.5 text-xs text-indigo-100 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-indigo-400 shrink-0" />
+            <span className="truncate">
+              Nova versão <strong>v{updateInfo.latestVersion}</strong> disponível (atual: v
+              {updateInfo.currentVersion})
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {updateBusy ? (
+              <span className="font-mono text-[11px] text-indigo-200">
+                {updateProgress?.stage === 'installing'
+                  ? 'Instalando e reiniciando...'
+                  : `Baixando... ${updateProgress?.percent ?? 0}%`}
+              </span>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={handleInstallUpdate}
+                  className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer transition"
+                >
+                  {updateInfo.isPortable ? 'Baixar nova versão' : 'Atualizar agora'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUpdateDismissed(true)}
+                  title="Fechar aviso"
+                  className="p-1 rounded hover:bg-white/10 text-indigo-300 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
+          </div>
         </div>
       )}
 

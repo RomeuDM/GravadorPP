@@ -30,6 +30,8 @@ src/web/dist/
 .env
 .env.*
 !.env.example
+*.key
+*.sig
 *.log
 *.tmp
 *.swp
@@ -40,3 +42,4 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+.agent/

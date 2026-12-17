@@ -15,6 +15,7 @@ pub mod screen_recorder;
 pub mod self_test;
 pub mod sherpa_asr;
 pub mod sherpa_capi;
+pub mod updater;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -2326,6 +2327,34 @@ fn get_diarization_status_cmd(state: State<Arc<AppState>>) -> DiarizationStatus 
     diarization::get_diarization_status(&state.paths)
 }
 
+#[tauri::command]
+async fn check_app_update(
+    app: AppHandle,
+    upd_state: State<'_, updater::UpdaterState>,
+) -> Result<updater::AppUpdateInfo, String> {
+    updater::check_for_update(&app, &upd_state).await
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: AppHandle,
+    upd_state: State<'_, updater::UpdaterState>,
+) -> Result<(), String> {
+    updater::download_and_install_pending(&app, &upd_state).await
+}
+
+#[tauri::command]
+fn open_releases_page() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", updater::RELEASES_PAGE_URL]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.spawn().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn fmt_srt(sec: f64) -> String {
     let ms_total = (sec.max(0.0) * 1000.0).round() as u64;
     let h = ms_total / 3_600_000;
@@ -2925,6 +2954,7 @@ pub fn run() {
     let state_single = state.clone();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
             if args.iter().any(|a| a.eq_ignore_ascii_case("--invisible")) {
                 enter_invisible_impl(app, &state_single);
@@ -2935,6 +2965,7 @@ pub fn run() {
             }
         }))
         .manage(state.clone())
+        .manage(updater::UpdaterState::default())
         .setup(move |app| {
             let handle = app.handle().clone();
 
@@ -3009,6 +3040,15 @@ pub fn run() {
                     let _ = app_hw.emit("hardware_updated", &fresh_hw);
                 })
                 .await;
+
+                // Verifica atualizações silenciosamente após o boot (sem travar startup)
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                let upd_state = app_boot.state::<updater::UpdaterState>();
+                if let Ok(info) = updater::check_for_update(&app_boot, &upd_state).await {
+                    if info.available {
+                        let _ = app_boot.emit("app_update_available", &info);
+                    }
+                }
             });
 
             // Worker offline
@@ -3279,7 +3319,10 @@ pub fn run() {
             export_transcript,
             update_settings,
             open_folder_in_explorer,
-            get_diarization_status_cmd
+            get_diarization_status_cmd,
+            check_app_update,
+            install_app_update,
+            open_releases_page
         ])
         .run(tauri::generate_context!())
         .expect("Erro ao executar GravadorPP");

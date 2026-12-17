@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   AppSettings,
+  AppUpdateInfo,
   AudioDeviceItem,
   DiarizationStatus,
   HardwareProfile,
@@ -63,6 +64,9 @@ export function SettingsModal({
   onResetRootDir,
 }: SettingsModalProps) {
   const [tab, setTab] = useState<'models' | 'devices' | 'diarization' | 'advanced'>('models');
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheckResult, setUpdateCheckResult] = useState<AppUpdateInfo | null>(null);
+  const [updateCheckErr, setUpdateCheckErr] = useState<string | null>(null);
 
   if (!open) return null;
 
@@ -907,6 +911,70 @@ export function SettingsModal({
                   <div><strong className="text-slate-200">Ctrl+Shift+P</strong> — Pausar / Retomar</div>
                   <div><strong className="text-slate-200">Ctrl+Shift+M</strong> — Marcar Momento</div>
                   <div><strong className="text-slate-200">Ctrl+Shift+H</strong> — Invisível / Pílula</div>
+                </div>
+              </div>
+
+              <div className="bg-[#0B0D12] border border-white/[0.06] rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="space-y-0.5">
+                  <div className="font-semibold text-slate-200">Atualizações (GitHub Releases)</div>
+                  <div className="text-[11px] text-slate-400">
+                    {updateCheckErr ? (
+                      <span className="text-rose-400">{updateCheckErr}</span>
+                    ) : updateCheckResult ? (
+                      updateCheckResult.available ? (
+                        <span className="text-indigo-300">
+                          Nova versão v{updateCheckResult.latestVersion} disponível!
+                        </span>
+                      ) : (
+                        <span className="text-emerald-400">
+                          Você já está na versão mais recente (v{updateCheckResult.currentVersion}).
+                        </span>
+                      )
+                    ) : (
+                      'Verifica automaticamente em segundo plano ao abrir.'
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  {updateCheckResult?.available && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (updateCheckResult.isPortable) {
+                          bridge.call('open_releases_page').catch(() => {});
+                        } else {
+                          bridge.call('install_app_update').catch(() => {});
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium cursor-pointer"
+                    >
+                      {updateCheckResult.isPortable ? 'Abrir download' : 'Atualizar agora'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={checkingUpdate}
+                    onClick={async () => {
+                      setCheckingUpdate(true);
+                      setUpdateCheckErr(null);
+                      try {
+                        const res = await bridge.call<AppUpdateInfo>('check_app_update');
+                        setUpdateCheckResult(res);
+                      } catch (err: any) {
+                        setUpdateCheckErr(String(err));
+                      } finally {
+                        setCheckingUpdate(false);
+                      }
+                    }}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 cursor-pointer"
+                  >
+                    {checkingUpdate ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RotateCcw className="w-3.5 h-3.5" />
+                    )}
+                    <span>Verificar agora</span>
+                  </button>
                 </div>
               </div>
             </div>

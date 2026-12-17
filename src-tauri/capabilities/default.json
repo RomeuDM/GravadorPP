@@ -11,6 +11,7 @@
     "core:window:allow-show",
     "core:window:allow-hide",
     "core:window:allow-set-focus",
-    "global-shortcut:default"
+    "global-shortcut:default",
+    "updater:default"
   ]
 }
